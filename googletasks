@@ -1,0 +1,3313 @@
+// ==UserScript==
+// @name         Google Tasks & Calendar Enhancements
+// @namespace    hansa24.margus
+// @version      9.6
+// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today, Today filter, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
+// @match        https://tasks.google.com/*
+// @match        https://calendar.google.com/*
+// @match        https://mail.google.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      calendar.google.com
+// @connect      outlook.office365.com
+// @connect      outlook.live.com
+// @connect      *
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ======================================================================
+    // Config
+    // ======================================================================
+    const CFG = {
+        debug: false,
+        quickDates: true,
+        timePresets: [
+            { label: 'All day', icon: '🌤️', hour: null, sub: '' },
+            { label: 'Lunch',   icon: '🍽️', hour: 12,   sub: '12:00' },
+            { label: 'Evening', icon: '🌆', hour: 18,   sub: '18:00' },
+            { label: 'Night',   icon: '🌙', hour: 21,   sub: '21:00' },
+        ],
+        defaultDueToday: true,            // new task -> due date is set to Today automatically
+        newTaskWindowMs: 2500,            // a row counts as "new" if its empty title gets focus within this time
+        todayFilter: true,
+        emojiFilters: true,              // live emoji filter chips under "Today"
+        tagFilters: true,                 // live #tag filter rows under "Today"
+        tagGraceMs: 2000,                 // drop unused filters after this delay (avoids redraw flicker)
+        typingHoldMs: 1200,               // don't spawn half-typed tags (#ba) mid-keystroke
+        priorityChips: true,
+        priorityShortcuts: true,          // Alt+1/2/3/4 on the selected task
+        taskImages: true,                 // attach & display thumbnail images on tasks
+        taskImageMaxPx: 1000,             // resize saved images to keep storage fast
+        todayEvents: true,                // show Calendar events card on standalone tasks.google.com
+        calendarLookaheadDays: 7,         // number of days shown after Today by default
+        showEmptyUpcomingDays: false,     // true = also show day headers for upcoming days with no events
+        hideCalendarTasks: true,          // exclude task-like items & items matching Google Tasks from events card
+        hidePriorityPrefixedEvents: true, // exclude calendar items starting with 🔴/🟡/🟢/🔵
+        calendarRefreshMin: 15,           // auto-refresh calendar feeds every N minutes
+        // Optional hardcoded feeds (you can also manage 2+ sources via the ⚙ button on the card):
+        // e.g. [{ name: 'Personal', color: '#1a73e8', url: 'https://calendar.google.com/calendar/ical/.../basic.ics' }]
+        calendarUrls: [],
+        throttleMs: 150,
+        fallbackScanMs: 600,
+    };
+
+    const L = {
+        done:     ['Done', 'Valmis'],
+        cancel:   ['Cancel', 'Tühista'],
+        repeat:   ['Repeat', 'Kordus', 'Korda'],
+        setTime:  ['Set time', 'Add time', 'Määra aeg', 'Lisa aeg'],
+        allTasks: ['All tasks', 'Kõik ülesanded'],
+        starred:  ['Starred', 'Tärniga'],
+        today:    ['Today', 'Täna'],
+        tomorrow: ['Tomorrow', 'Homme'],
+    };
+
+    const PAGE_WIN = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const HOST = location.hostname;
+    const IS_TOP = window.self === window.top;
+    const IS_CAL = HOST === 'calendar.google.com';
+    const IS_STANDALONE_TASKS =
+        HOST === 'tasks.google.com' && IS_TOP && !location.pathname.startsWith('/embed');
+    const isTasksView = () =>
+        HOST === 'tasks.google.com' || (IS_CAL && /\/tasks(\/|$)/.test(location.pathname));
+
+    const MENU_CLASS = 'gte-quick-dates';
+    const HOST_CLASS = 'gte-host';
+
+    try { localStorage.removeItem('gte-tags-v1'); } catch (_) { /* ignore */ }
+
+    // ======================================================================
+    // Shared helpers
+    // ======================================================================
+    const log = (...a) => { if (CFG.debug) console.log('[GTE]', ...a); };
+    const isVisible = el => !!el && el.offsetWidth > 0 && el.offsetHeight > 0;
+    const textOf = el => (el.textContent || '').trim();
+    const hasAny = (txt, arr) => arr.some(s => txt.includes(s));
+    const notOurs = el => !el.closest('.' + MENU_CLASS);
+    const normalizeTitle = s => (s || '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+    const stripPriorityPrefix = s => (s || '').replace(/^\s*(?:🔴|🟡|🟢|🔵)\s*/u, '');
+
+    function focusNoScroll(el) {
+        if (!el || typeof el.focus !== 'function') return;
+        try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+    }
+
+    // Prevent/recover from Chromium scrolling overflow:hidden layout shells when tasks jump far down
+    function resetTrappedScroll() {
+        if (!IS_STANDALONE_TASKS) return;
+        const html = document.documentElement;
+        const body = document.body;
+        if (!html || !body) return;
+
+        const htmlStyle = getComputedStyle(html);
+        const bodyStyle = getComputedStyle(body);
+
+        const vpLockedY =
+            htmlStyle.overflowY === 'hidden' || htmlStyle.overflowY === 'clip' ||
+            (htmlStyle.overflowY === 'visible' && (bodyStyle.overflowY === 'hidden' || bodyStyle.overflowY === 'clip'));
+        if (vpLockedY && (window.scrollY !== 0 || html.scrollTop !== 0 || body.scrollTop !== 0)) {
+            html.scrollTop = 0;
+            body.scrollTop = 0;
+            window.scrollTo(window.scrollX, 0);
+        }
+
+        const vpLockedX =
+            htmlStyle.overflowX === 'hidden' || htmlStyle.overflowX === 'clip' ||
+            (htmlStyle.overflowX === 'visible' && (bodyStyle.overflowX === 'hidden' || bodyStyle.overflowX === 'clip'));
+        if (vpLockedX && (window.scrollX !== 0 || html.scrollLeft !== 0 || body.scrollLeft !== 0)) {
+            html.scrollLeft = 0;
+            body.scrollLeft = 0;
+            window.scrollTo(0, window.scrollY);
+        }
+
+        const seen = new Set([html, body]);
+        const probes = [
+            document.querySelector('div[role="listitem"]'),
+            document.getElementById('gt-today-filter-btn'),
+            document.querySelector('main, [role="main"]'),
+        ].filter(Boolean);
+
+        for (const start of probes) {
+            for (let p = start; p && p !== body; p = p.parentElement) {
+                if (seen.has(p)) continue;
+                seen.add(p);
+                if (p.scrollTop === 0 && p.scrollLeft === 0) continue;
+                const s = getComputedStyle(p);
+                if (s.overflowY === 'hidden' || s.overflowY === 'clip') p.scrollTop = 0;
+                if (s.overflowX === 'hidden' || s.overflowX === 'clip') p.scrollLeft = 0;
+            }
+        }
+    }
+
+    function scheduleScrollGuard() {
+        if (!IS_STANDALONE_TASKS) return;
+        requestAnimationFrame(resetTrappedScroll);
+        setTimeout(resetTrappedScroll, 150);
+        setTimeout(resetTrappedScroll, 400);
+        setTimeout(resetTrappedScroll, 800);
+    }
+
+    if (IS_STANDALONE_TASKS) {
+        document.addEventListener('focusin', () => {
+            requestAnimationFrame(resetTrappedScroll);
+        }, true);
+        PAGE_WIN.gteUnlockScroll = resetTrappedScroll;
+    }
+
+    function startOfToday() {
+        const n = new Date();
+        return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+    }
+
+    function addDays(base, n) {
+        return new Date(base.getFullYear(), base.getMonth(), base.getDate() + n);
+    }
+
+    function localDayKey(d) {
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function getTargetDate(type) {
+        const t = startOfToday();
+        const dow = t.getDay(); // 0 = Sun ... 6 = Sat
+        if (type === 'tomorrow') t.setDate(t.getDate() + 1);
+        else if (type === 'weekend') t.setDate(t.getDate() + ((6 - dow + 7) % 7 || 7));
+        else if (type === 'nextweek') t.setDate(t.getDate() + (((1 - dow + 7) % 7) || 7));
+        return t;
+    }
+
+    function simulateClick(el, pt) {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        const x = Math.round(pt ? pt.x : r.left + r.width / 2);
+        const y = Math.round(pt ? pt.y : r.top + r.height / 2);
+        const o = {
+            bubbles: true, cancelable: true, composed: true, view: PAGE_WIN, detail: 1,
+            screenX: x, screenY: y, clientX: x, clientY: y, button: 0,
+        };
+        el.dispatchEvent(new PointerEvent('pointerover', { ...o, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mouseover', { ...o, buttons: 0 }));
+        el.dispatchEvent(new PointerEvent('pointermove', { ...o, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mousemove', { ...o, buttons: 0 }));
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1 }));
+        el.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1 }));
+        el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('click', { ...o, buttons: 0 }));
+    }
+
+    const clickableOf = el => (el && el.closest('button, [role="button"]')) || el;
+
+    // --- Month header parsing (en / et / page language) ---
+    const MONTHS = (() => {
+        const map = {};
+        const langs = ['en-US', 'et-EE', document.documentElement.lang].filter(Boolean);
+        for (const lang of langs) {
+            for (let m = 0; m < 12; m++) {
+                for (const style of ['long', 'short']) {
+                    try {
+                        const name = new Date(2000, m, 1).toLocaleString(lang, { month: style })
+                            .toLowerCase().replace('.', '');
+                        map[name] = m;
+                    } catch (_) { /* invalid locale */ }
+                }
+            }
+        }
+        return map;
+    })();
+    const MONTH_HEADER_RX = /^(\p{L}+)\.?\s+(\d{4})$/u;
+
+    function parseMonthHeader(txt) {
+        const m = MONTH_HEADER_RX.exec((txt || '').trim());
+        if (!m) return null;
+        const month = MONTHS[m[1].toLowerCase()];
+        return month === undefined ? null : { y: Number(m[2]), m: month };
+    }
+
+    function findMonthHeader(root) {
+        return Array.from(root.querySelectorAll('*')).find(el =>
+            notOurs(el) && isVisible(el) &&
+            parseMonthHeader(textOf(el)) &&
+            !Array.from(el.children).some(c => textOf(c) === textOf(el))
+        ) || null;
+    }
+
+    function navigateToMonth(popup, targetDate) {
+        const header = findMonthHeader(popup);
+        if (!header) return 0;
+        const shown = parseMonthHeader(textOf(header));
+        const diff = (targetDate.getFullYear() * 12 + targetDate.getMonth()) - (shown.y * 12 + shown.m);
+        if (diff === 0) return 0;
+
+        let row = header.parentElement;
+        while (row && row !== popup && row.querySelectorAll('button, [role="button"]').length < 2) {
+            row = row.parentElement;
+        }
+        if (!row) return 0;
+        const navBtns = Array.from(row.querySelectorAll('button, [role="button"]')).filter(notOurs);
+        const stepBtn = diff > 0 ? navBtns[navBtns.length - 1] : navBtns[0];
+        for (let i = 0; i < Math.abs(diff); i++) simulateClick(stepBtn);
+        return Math.abs(diff);
+    }
+
+    function findDayCell(popup, targetDate) {
+        const want = String(targetDate.getDate());
+        const dayNodes = Array.from(popup.querySelectorAll('*')).filter(el => {
+            if (!notOurs(el) || !isVisible(el)) return false;
+            const t = textOf(el);
+            if (!/^([1-9]|[12]\d|3[01])$/.test(t)) return false;
+            return !Array.from(el.children).some(c => textOf(c) === t);
+        });
+
+        let inMonth = false;
+        for (const node of dayNodes) {
+            const n = textOf(node);
+            if (n === '1') {
+                if (inMonth) break;
+                inMonth = true;
+            }
+            if (inMonth && n === want) return node;
+        }
+
+        const y = targetDate.getFullYear();
+        const m = String(targetDate.getMonth() + 1).padStart(2, '0');
+        const d = String(targetDate.getDate()).padStart(2, '0');
+        return popup.querySelector(`[data-date="${y}${m}${d}"], [data-ical="${y}${m}${d}"]`);
+    }
+
+    // --- Quick date (+ optional time-only) menu UI ---
+    function buildQuickMenu(onPickDate, compact, onPickTime) {
+        const fmtDay = d => d.toLocaleDateString('en-US', { weekday: 'long' });
+        const fmtShort = d => d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+        const dow = new Date().getDay();
+        const weekendLabel = (dow === 0 || dow === 6) ? 'Next weekend' : 'This weekend';
+
+        const options = [
+            { type: 'today',    label: 'Today',      icon: '📅', sub: fmtDay(getTargetDate('today')) },
+            { type: 'tomorrow', label: 'Tomorrow',   icon: '☀️', sub: fmtDay(getTargetDate('tomorrow')) },
+            { type: 'weekend',  label: weekendLabel, icon: '🛋️', sub: fmtShort(getTargetDate('weekend')) },
+            { type: 'nextweek', label: 'Next week',  icon: '🗓️', sub: fmtShort(getTargetDate('nextweek')) },
+            { type: null,       label: 'No date',    icon: '🚫', sub: '' },
+        ];
+
+        const menu = document.createElement('div');
+        menu.className = MENU_CLASS;
+        menu.style.cssText =
+            `display:flex; flex-direction:column; gap:${compact ? 1 : 2}px; box-sizing:border-box; width:100%; background:inherit; flex-shrink:0;
+             padding:${compact ? '8px 12px 6px' : '10px 14px 8px'}; border-bottom:1px solid #e0e0e0;
+             font-family:"Google Sans",Roboto,sans-serif; font-size:${compact ? 13 : 13.5}px; color:#1f1f1f;`;
+
+        menu.addEventListener('mousedown', e => e.preventDefault());
+
+        for (const opt of options) {
+            const row = document.createElement('div');
+            row.style.cssText = `display:flex; justify-content:space-between; align-items:center;
+                padding:${compact ? '4px 8px' : '5px 8px'}; border-radius:${compact ? 6 : 8}px;
+                cursor:pointer; user-select:none;`;
+            row.addEventListener('mouseenter', () => { row.style.backgroundColor = 'rgba(0,0,0,0.06)'; });
+            row.addEventListener('mouseleave', () => { row.style.backgroundColor = 'transparent'; });
+
+            const left = document.createElement('span');
+            left.style.cssText = `display:flex; align-items:center; gap:${compact ? 9 : 11}px; font-weight:500;`;
+            const icon = document.createElement('span');
+            icon.textContent = opt.icon;
+            const label = document.createElement('span');
+            label.textContent = opt.label;
+            left.append(icon, label);
+
+            const right = document.createElement('span');
+            right.style.cssText = `color:#5f6368; font-size:${compact ? 11 : 12}px; margin-left:12px;`;
+            right.textContent = opt.sub;
+
+            row.append(left, right);
+            row.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                onPickDate(opt.type ? getTargetDate(opt.type) : null);
+            });
+            menu.appendChild(row);
+        }
+
+        if (onPickTime && CFG.timePresets && CFG.timePresets.length) {
+            const grid = document.createElement('div');
+            grid.style.cssText =
+                `display:grid; grid-template-columns:1fr 1fr; gap:${compact ? 4 : 5}px; ` +
+                `margin-top:${compact ? 4 : 5}px; padding-top:${compact ? 6 : 7}px; border-top:1px solid #eceff1;`;
+
+            for (const tp of CFG.timePresets) {
+                const cell = document.createElement('div');
+                cell.style.cssText =
+                    `display:flex; align-items:center; justify-content:space-between; gap:4px; ` +
+                    `padding:${compact ? '4px 7px' : '5px 8px'}; border-radius:${compact ? 6 : 8}px; ` +
+                    `border:1px solid #d7dbdf; cursor:pointer; user-select:none; font-size:${compact ? 12 : 12.5}px; box-sizing:border-box;`;
+                cell.title = tp.hour === null ? 'Set time to All day (keep date)' : `Set time to ${tp.sub} (keep date)`;
+                cell.addEventListener('mouseenter', () => { cell.style.backgroundColor = 'rgba(0,0,0,0.06)'; });
+                cell.addEventListener('mouseleave', () => { cell.style.backgroundColor = 'transparent'; });
+
+                const left = document.createElement('span');
+                left.style.cssText = 'display:flex; align-items:center; gap:5px; font-weight:500; white-space:nowrap;';
+                const ic = document.createElement('span');
+                ic.textContent = tp.icon;
+                const lbl = document.createElement('span');
+                lbl.textContent = tp.label;
+                left.append(ic, lbl);
+                cell.appendChild(left);
+
+                if (tp.sub) {
+                    const right = document.createElement('span');
+                    right.style.cssText = 'color:#5f6368; font-size:11px; white-space:nowrap;';
+                    right.textContent = tp.sub;
+                    cell.appendChild(right);
+                }
+
+                cell.addEventListener('click', e => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onPickTime(tp.hour);
+                });
+                grid.appendChild(cell);
+            }
+            menu.appendChild(grid);
+        }
+
+        return menu;
+    }
+
+    function mountMenu(popup, menu) {
+        let p = popup;
+        for (let i = 0; i < 3 && p && p !== document.body; i++) {
+            const role = p.getAttribute('role');
+            const pos = getComputedStyle(p).position;
+            p.style.maxHeight = '94vh';
+            p.style.height = 'auto';
+            if (role === 'dialog' || pos === 'fixed') break;
+            p = p.parentElement;
+        }
+        popup.classList.add(HOST_CLASS);
+        popup.insertBefore(menu, popup.firstChild);
+    }
+
+    const alreadyHandled = el =>
+        !!(el.querySelector('.' + MENU_CLASS) || el.closest('.' + HOST_CLASS) || el.querySelector('.' + HOST_CLASS));
+
+    // ======================================================================
+    // Module 1: Tasks date & time modal (Done / Cancel dialog)
+    // Runs on tasks.google.com, Calendar Tasks side panel, and Gmail Tasks side panel.
+    // ======================================================================
+    const TasksDatePicker = (() => {
+        const TIME_VAL_RX = /^\d{1,2}[:.]\d{2}(\s?[ap]\.?m\.?)?$/i;
+
+        function findLeaf(root, labels, caseInsensitive) {
+            const lowered = caseInsensitive ? labels.map(s => s.toLowerCase()) : null;
+            return Array.from(root.querySelectorAll('*')).find(el => {
+                if (!notOurs(el) || !isVisible(el)) return false;
+                const t = textOf(el);
+                if (!t) return false;
+                const match = caseInsensitive ? lowered.includes(t.toLowerCase()) : labels.includes(t);
+                if (!match) return false;
+                return !Array.from(el.children).some(c => textOf(c) === t);
+            }) || null;
+        }
+
+        function findTimeInput(popup) {
+            const inputs = Array.from(popup.querySelectorAll('input')).filter(i =>
+                notOurs(i) && isVisible(i) &&
+                !['checkbox', 'radio', 'hidden', 'button', 'submit'].includes((i.type || '').toLowerCase())
+            );
+            if (!inputs.length) return null;
+            const labeled = inputs.find(i => {
+                const meta = ((i.getAttribute('aria-label') || '') + ' ' + (i.getAttribute('placeholder') || '')).toLowerCase();
+                return meta.includes('time') || meta.includes('aeg') || meta.includes('kell') || TIME_VAL_RX.test((i.value || '').trim());
+            });
+            return labeled || inputs[0];
+        }
+
+        function findTimeTrigger(popup) {
+            const input = findTimeInput(popup);
+            if (input) return input;
+            const setLeaf = findLeaf(popup, L.setTime, true);
+            if (setLeaf) return clickableOf(setLeaf);
+            const valLeaf = Array.from(popup.querySelectorAll('span, div, button')).find(el =>
+                notOurs(el) && isVisible(el) && el.children.length === 0 && TIME_VAL_RX.test(textOf(el))
+            );
+            if (valLeaf) return clickableOf(valLeaf);
+            const ariaBtn = Array.from(popup.querySelectorAll('button, [role="button"]')).find(b => {
+                if (!notOurs(b) || !isVisible(b)) return false;
+                const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                return lbl.includes('set time') || lbl.includes('add time') || lbl.includes('määra aeg') || lbl.includes('lisa aeg');
+            });
+            return ariaBtn || null;
+        }
+
+        function matchesHour(txt, hour) {
+            const t = (txt || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            if (!t || /a\.?m\.?$/.test(t)) return false; // 12:00 / 18:00 / 21:00 are never AM
+            if (hour === 12) return /^12[:.]00(\s?p\.?m\.?)?$/.test(t);
+            const h12 = hour - 12;
+            const rx24 = new RegExp(`^0?${hour}[:.]00$`);
+            const rx12 = new RegExp(`^0?${h12}[:.]00\\s?p\\.?m\\.?$`);
+            return rx24.test(t) || rx12.test(t);
+        }
+
+        function findTimeDropdownOption(popup, hour) {
+            const primary = Array.from(document.querySelectorAll(
+                '[role="option"], [role="menuitem"], [role="listbox"] li, [role="menu"] li'
+            ));
+            for (const el of primary) {
+                if (!notOurs(el) || !isVisible(el)) continue;
+                if (matchesHour(textOf(el), hour)) return el;
+            }
+            const menus = document.querySelectorAll('[role="listbox"], [role="menu"], ul');
+            for (const menu of menus) {
+                if (!notOurs(menu) || !isVisible(menu)) continue;
+                if (!popup.contains(menu)) {
+                    const pos = getComputedStyle(menu).position;
+                    const role = menu.getAttribute('role');
+                    if (role !== 'listbox' && role !== 'menu' && pos !== 'fixed' && pos !== 'absolute') continue;
+                }
+                const nodes = menu.querySelectorAll('div, span, button, li');
+                for (const el of nodes) {
+                    if (el.children.length !== 0 || !isVisible(el)) continue;
+                    if (matchesHour(textOf(el), hour)) return clickableOf(el);
+                }
+            }
+            return null;
+        }
+
+        // Scroll ONLY the nearest scrollable ancestor (never scrollIntoView, which traps overflow:hidden shells)
+        function scrollInsideScrollableParent(el, stopAt) {
+            let p = el.parentElement;
+            const limit = stopAt || document.body;
+            while (p && p !== limit && p !== document.body) {
+                const oy = getComputedStyle(p).overflowY;
+                if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && p.scrollHeight > p.clientHeight) {
+                    const er = el.getBoundingClientRect();
+                    const pr = p.getBoundingClientRect();
+                    if (er.top < pr.top) p.scrollTop -= (pr.top - er.top);
+                    else if (er.bottom > pr.bottom) p.scrollTop += (er.bottom - pr.bottom);
+                    break;
+                }
+                p = p.parentElement;
+            }
+        }
+
+        function detect12Hour(input) {
+            const cur = input ? (input.value || '').trim() : '';
+            if (/\b[ap]\.?m\.?\b/i.test(cur)) return true;
+            if (/^\d{1,2}[:.]\d{2}$/.test(cur)) return false;
+
+            const opts = document.querySelectorAll('[role="option"], [role="menuitem"]');
+            for (const o of opts) {
+                if (!isVisible(o)) continue;
+                const t = textOf(o);
+                if (/\b\d{1,2}:\d{2}\s?[ap]m\b/i.test(t)) return true;
+                if (/^(?:1[3-9]|2[0-3])[:.]\d{2}$/.test(t)) return false;
+            }
+
+            const chips = document.querySelectorAll('div[role="listitem"] button, div[role="listitem"] span');
+            for (const c of chips) {
+                if (c.children.length !== 0) continue;
+                const t = textOf(c);
+                if (/^\d{1,2}:\d{2}\s?[ap]m$/i.test(t)) return true;
+                if (/^(?:1[3-9]|2[0-3]):\d{2}$/.test(t)) return false;
+            }
+
+            const lang = (document.documentElement.lang || navigator.language || '').toLowerCase();
+            return lang.startsWith('en-us') || lang === 'en';
+        }
+
+        function formatTimeForInput(hour, use12h) {
+            if (use12h) return hour === 12 ? '12:00 PM' : `${hour - 12}:00 PM`;
+            return `${String(hour).padStart(2, '0')}:00`;
+        }
+
+        function writeInputValue(input, val) {
+            focusNoScroll(input);
+            input.select();
+            if (typeof input.setSelectionRange === 'function') {
+                try { input.setSelectionRange(0, (input.value || '').length); } catch (_) { /* ignore */ }
+            }
+            const ok = val
+                ? (document.execCommand && document.execCommand('insertText', false, val))
+                : (document.execCommand && document.execCommand('delete', false));
+            if (!ok || input.value !== val) {
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(input, val); else input.value = val;
+            }
+            input.dispatchEvent(new InputEvent('beforeinput', {
+                bubbles: true, cancelable: true,
+                inputType: val ? 'insertText' : 'deleteContentBackward',
+                data: val || null,
+            }));
+            input.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                inputType: val ? 'insertText' : 'deleteContentBackward',
+                data: val || null,
+            }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            const k = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
+            ['keydown', 'keypress', 'keyup'].forEach(t => input.dispatchEvent(new KeyboardEvent(t, k)));
+        }
+
+        function findClearTimeBtn(popup, timeEl, doneBtn, cancelBtn) {
+            if (!timeEl) return null;
+            const repeatLeaf = findLeaf(popup, L.repeat, true);
+            const fieldRect = timeEl.getBoundingClientRect();
+
+            let row = timeEl.parentElement;
+            for (let depth = 0; depth < 4 && row && row !== popup; depth++, row = row.parentElement) {
+                if ((doneBtn && row.contains(doneBtn)) ||
+                    (cancelBtn && row.contains(cancelBtn)) ||
+                    (repeatLeaf && row.contains(repeatLeaf)) ||
+                    /\brepeat\b|\bkord/i.test(row.textContent || '')) {
+                    break;
+                }
+                const btns = Array.from(row.querySelectorAll('button, [role="button"]')).filter(b =>
+                    notOurs(b) && isVisible(b) && b !== timeEl && b !== doneBtn && b !== cancelBtn && !b.contains(timeEl)
+                );
+                if (!btns.length) continue;
+
+                const byLabel = btns.find(b => {
+                    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                    return /clear|remove|delete|none|tühjend|eemald|kustut/.test(lbl);
+                });
+                if (byLabel) return byLabel;
+
+                const onRight = btns.find(b => b.getBoundingClientRect().left >= fieldRect.right - 28);
+                if (onRight) return onRight;
+            }
+            return null;
+        }
+
+        function selectDate(popup, targetDate) {
+            const cancelBtn = clickableOf(findLeaf(popup, L.cancel));
+            const doneBtn = clickableOf(findLeaf(popup, L.done));
+
+            if (!targetDate) {
+                let footer = cancelBtn ? cancelBtn.parentElement : null;
+                while (footer && footer !== popup && !footer.contains(doneBtn)) footer = footer.parentElement;
+                if (footer) {
+                    const extra = Array.from(footer.querySelectorAll('button, [role="button"]'))
+                        .filter(b => isVisible(b) && b !== cancelBtn && b !== doneBtn);
+                    if (extra.length) { simulateClick(extra[0]); scheduleScrollGuard(); return; }
+                }
+                if (cancelBtn) simulateClick(cancelBtn);
+                scheduleScrollGuard();
+                return;
+            }
+
+            const steps = navigateToMonth(popup, targetDate);
+            setTimeout(() => {
+                const cell = findDayCell(popup, targetDate);
+                if (cell) simulateClick(cell.closest('button, [role="button"], [role="gridcell"]') || cell);
+                setTimeout(() => {
+                    if (doneBtn && doneBtn.isConnected) simulateClick(doneBtn);
+                    scheduleScrollGuard();
+                }, 80);
+            }, steps ? 120 : 30);
+        }
+
+        function selectTime(popup, hour) {
+            const cancelBtn = clickableOf(findLeaf(popup, L.cancel));
+            const doneBtn = clickableOf(findLeaf(popup, L.done));
+            const clickDone = () => {
+                setTimeout(() => {
+                    if (doneBtn && doneBtn.isConnected) simulateClick(doneBtn);
+                    scheduleScrollGuard();
+                }, 120);
+            };
+
+            const ctrl = findTimeTrigger(popup);
+            if (!ctrl) {
+                log('Time control not found in popup');
+                clickDone();
+                return;
+            }
+
+            scrollInsideScrollableParent(ctrl, popup);
+
+            // "All day": remove only the time, keep the current date
+            if (hour === null) {
+                const clearBtn = findClearTimeBtn(popup, ctrl, doneBtn, cancelBtn);
+                if (clearBtn) {
+                    simulateClick(clearBtn);
+                    clickDone();
+                    return;
+                }
+                const input = findTimeInput(popup);
+                if (input && (input.value || '').trim()) {
+                    writeInputValue(input, '');
+                    input.blur();
+                }
+                clickDone();
+                return;
+            }
+
+            // Specific hour (12 / 18 / 21): open time picker, choose matching option or type it
+            if (ctrl.tagName === 'INPUT') focusNoScroll(ctrl);
+            simulateClick(ctrl);
+
+            const pickOrType = attempt => {
+                const opt = findTimeDropdownOption(popup, hour);
+                if (opt) {
+                    scrollInsideScrollableParent(opt);
+                    simulateClick(opt);
+                    clickDone();
+                    return;
+                }
+
+                const input = findTimeInput(popup);
+                if (input) {
+                    const formatted = formatTimeForInput(hour, detect12Hour(input));
+                    writeInputValue(input, formatted);
+                    setTimeout(() => {
+                        const optAfter = findTimeDropdownOption(popup, hour);
+                        if (optAfter) {
+                            scrollInsideScrollableParent(optAfter);
+                            simulateClick(optAfter);
+                        } else {
+                            input.blur();
+                        }
+                        clickDone();
+                    }, 70);
+                    return;
+                }
+
+                if (attempt < 1) {
+                    setTimeout(() => pickOrType(attempt + 1), 110);
+                } else {
+                    clickDone();
+                }
+            };
+
+            setTimeout(() => pickOrType(0), 90);
+        }
+
+        // Finds the open Tasks Done/Cancel date dialog (or null)
+        function findPopup() {
+            const leaves = document.querySelectorAll('span, button, div');
+            for (const el of leaves) {
+                if (!isVisible(el) || !notOurs(el)) continue;
+                const elTxt = textOf(el);
+                if (!L.done.includes(elTxt)) continue;
+                if (Array.from(el.children).some(c => textOf(c) === elTxt)) continue;
+
+                let curr = el.parentElement;
+                while (curr && curr !== document.body) {
+                    const txt = curr.textContent || '';
+                    if (hasAny(txt, L.cancel) && txt.includes('10') && txt.includes('15') && txt.includes('20')) {
+                        if (curr.offsetWidth > 200 && curr.offsetWidth < 500) return curr;
+                    }
+                    curr = curr.parentElement;
+                }
+            }
+            return null;
+        }
+
+        function scan() {
+            const popup = findPopup();
+            if (!popup || alreadyHandled(popup)) return;
+            const compact = popup.offsetWidth < 340 || IS_CAL || !IS_TOP;
+            mountMenu(
+                popup,
+                buildQuickMenu(d => selectDate(popup, d), compact, h => selectTime(popup, h))
+            );
+            log('Tasks date+time menu injected', popup);
+        }
+
+        // Wait for the date dialog to open, pick Today and press Done
+        function pickToday(timeoutMs, onDone) {
+            const t0 = Date.now();
+            const poll = () => {
+                const popup = findPopup();
+                if (popup) {
+                    selectDate(popup, startOfToday());
+                    setTimeout(() => onDone && onDone(true), 400);
+                    return;
+                }
+                if (Date.now() - t0 < timeoutMs) setTimeout(poll, 80);
+                else if (onDone) onDone(false);
+            };
+            setTimeout(poll, 60);
+        }
+
+        return { scan, pickToday };
+    })();
+
+    // ======================================================================
+    // Module 2: Calendar event/task date picker popup (calendar.google.com)
+    // ======================================================================
+    const CalendarDatePicker = (() => {
+        let lastFocusedInput = null;
+        document.addEventListener('focusin', e => {
+            if (e.target && e.target.tagName === 'INPUT') lastFocusedInput = e.target;
+        }, true);
+
+        function findDateInput() {
+            const a = document.activeElement;
+            if (a && a.tagName === 'INPUT') return a;
+            if (lastFocusedInput && lastFocusedInput.isConnected && isVisible(lastFocusedInput)) return lastFocusedInput;
+            const inputs = Array.from(document.querySelectorAll('input[type="text"], input:not([type])')).filter(isVisible);
+            return inputs.find(i => /\d/.test(i.value) && /\p{L}/u.test(i.value)) || null;
+        }
+
+        function commitDateToInput(input, date) {
+            if (!input) return;
+            const formatted = date ? date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+            focusNoScroll(input);
+            input.select();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            if (setter) setter.call(input, formatted); else input.value = formatted;
+            input.dispatchEvent(new InputEvent('input', { bubbles: true, data: formatted, inputType: 'insertText' }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            const k = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
+            ['keydown', 'keypress', 'keyup'].forEach(t => input.dispatchEvent(new KeyboardEvent(t, k)));
+        }
+
+        function select(popup, targetDate) {
+            const input = findDateInput();
+            const before = input ? input.value : null;
+
+            if (!targetDate) {
+                const trash = Array.from(popup.querySelectorAll('button, [role="button"]')).find(el => {
+                    const lbl = (el.getAttribute('aria-label') || '').toLowerCase();
+                    return notOurs(el) && isVisible(el) &&
+                        (lbl.includes('delete') || lbl.includes('clear') || lbl.includes('remove') ||
+                         lbl.includes('kustuta') || lbl.includes('tühjenda'));
+                });
+                if (trash) simulateClick(trash);
+                else if (input) commitDateToInput(input, null);
+                return;
+            }
+
+            const steps = navigateToMonth(popup, targetDate);
+            setTimeout(() => {
+                const cell = findDayCell(popup, targetDate);
+                if (cell) {
+                    const r = cell.getBoundingClientRect();
+                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    simulateClick(hit && popup.contains(hit) && notOurs(hit) ? hit : cell);
+                }
+                setTimeout(() => {
+                    if (input && input.isConnected && input.value === before && document.body.contains(popup)) {
+                        commitDateToInput(input, targetDate);
+                    }
+                }, 80);
+            }, steps ? 120 : 10);
+        }
+
+        function isFloatingPopup(el) {
+            if (el.closest('[role="navigation"], aside, #drawerMiniMonthNavigator, [aria-label="Mini calendar"]')) return false;
+            let curr = el;
+            while (curr && curr !== document.body) {
+                const txt = curr.textContent || '';
+                if (txt.includes('My calendars') || txt.includes('Other calendars') ||
+                    txt.includes('Minu kalendrid') || txt.includes('Muud kalendrid')) return false;
+                const s = getComputedStyle(curr);
+                if (curr.getAttribute('role') === 'dialog' ||
+                    ((s.position === 'fixed' || s.position === 'absolute') && s.boxShadow !== 'none' && curr.offsetWidth < 460)) {
+                    return true;
+                }
+                curr = curr.parentElement;
+            }
+            return false;
+        }
+
+        function scan() {
+            const nodes = document.querySelectorAll('span, div');
+            for (const el of nodes) {
+                if (el.children.length !== 0 || !isVisible(el) || !parseMonthHeader(textOf(el))) continue;
+                let curr = el.parentElement;
+                while (curr && curr !== document.body) {
+                    const txt = curr.textContent || '';
+                    if (txt.includes('10') && txt.includes('15') && txt.includes('20') &&
+                        curr.offsetWidth >= 180 && curr.offsetWidth <= 420 &&
+                        curr.offsetHeight >= 180 && curr.offsetHeight <= 560 &&
+                        isFloatingPopup(curr)) {
+                        // Leave Done + Cancel modals to TasksDatePicker (includes time presets)
+                        if (hasAny(txt, L.done) && hasAny(txt, L.cancel)) return;
+                        if (!alreadyHandled(curr)) {
+                            const popup = curr;
+                            mountMenu(popup, buildQuickMenu(d => select(popup, d), true));
+                            log('Calendar date menu injected', popup);
+                        }
+                        return;
+                    }
+                    curr = curr.parentElement;
+                }
+            }
+        }
+
+        return { scan };
+    })();
+
+    // ======================================================================
+    // Module 3: Built-in ICS parser + Today & 7-Day Calendar Events card
+    // Only mounts on top-level standalone tasks.google.com (never on Calendar/Gmail/iframes)
+    // Default = Today + next 7 days; sidebar Today filter ON = Today's events only
+    // ======================================================================
+    const TodayCalendar = (() => {
+        const STORE_SOURCES = 'gte-cal-sources-v2';
+        const LEGACY_STORE_URLS = 'gte-cal-urls-v1';
+        const CARD_ID = 'gte-today-calendar-card';
+        const DEFAULT_COLORS = ['#1a73e8', '#0b8043', '#8e24aa', '#e67c73', '#f4511e', '#039be5'];
+        const DAY_MAP = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+        const tzFmtCache = new Map();
+
+        let rawEvents = [];
+        let events = [];
+        let feedWarnings = [];
+        let loading = false;
+        let lastFetchAt = 0;
+        let lastFetchDay = '';
+        let settingsOpen = false;
+        let draftSources = null;
+        let pageTaskTitles = new Set();
+        let pageTaskSig = '';
+        let lastTodayFilter = false;
+        let expanded = true; // default: show Today + next 7 days
+
+        function setExpanded(val) {
+            expanded = !!val;
+            render();
+        }
+
+        function syncTodayFilter(active) {
+            const next = !!active;
+            if (next === lastTodayFilter) return;
+            lastTodayFilter = next;
+            expanded = !next; // Today filter ON -> today's events only; OFF -> all 7 days
+            render();
+        }
+
+        function injectCalStyles() {
+            if (document.getElementById('gte-cal-styles')) return;
+            const s = document.createElement('style');
+            s.id = 'gte-cal-styles';
+            s.textContent = `
+                #${CARD_ID} {
+                    position: fixed; bottom: 24px; right: 24px; width: 325px;
+                    max-height: calc(100vh - 100px); z-index: 900;
+                    display: flex; flex-direction: column;
+                    background: #fff; border: 1px solid #dadce0; border-radius: 16px;
+                    font-family: "Google Sans", Roboto, sans-serif; color: #1f1f1f;
+                    box-sizing: border-box; overflow: hidden;
+                    box-shadow: 0 2px 8px rgba(60,64,67,0.12);
+                }
+                .gte-cal-hdr {
+                    display: flex; align-items: center; justify-content: space-between;
+                    gap: 6px; padding: 10px 10px 10px 14px; cursor: pointer;
+                    user-select: none; flex-shrink: 0;
+                }
+                .gte-cal-hdr:hover { background: rgba(0,0,0,0.025); }
+                .gte-cal-hdr-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+                .gte-cal-title { font-size: 14px; font-weight: 600; white-space: nowrap; }
+                .gte-cal-date { font-size: 12px; color: #5f6368; white-space: nowrap; }
+                .gte-cal-badge {
+                    font-size: 11px; font-weight: 600; color: #001d35; background: #c2e7ff;
+                    border-radius: 100px; padding: 1px 7px; line-height: 16px;
+                }
+                .gte-cal-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+                .gte-cal-icon-btn {
+                    display: inline-flex; align-items: center; justify-content: center;
+                    width: 26px; height: 26px; border: none; border-radius: 50%;
+                    background: transparent; color: #444746; font-size: 14px;
+                    cursor: pointer; text-decoration: none;
+                }
+                .gte-cal-icon-btn:hover { background: rgba(0,0,0,0.06); }
+                .gte-cal-pill-btn {
+                    display: inline-flex; align-items: center; gap: 3px;
+                    height: 24px; padding: 0 8px; border: 1px solid #dadce0; border-radius: 100px;
+                    background: transparent; color: #444746; font-family: inherit;
+                    font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+                }
+                .gte-cal-pill-btn:hover { background: rgba(0,0,0,0.05); }
+                .gte-cal-pill-btn.gte-active { background: #c2e7ff; border-color: #7fcfff; color: #001d35; }
+                .gte-cal-body { border-top: 1px solid #eef0f2; padding: 6px 8px 8px; overflow-y: auto; }
+                .gte-cal-row {
+                    display: flex; align-items: baseline; gap: 8px; padding: 5px 8px;
+                    border-radius: 8px; font-size: 13px; line-height: 1.35;
+                }
+                .gte-cal-row:hover { background: rgba(0,0,0,0.035); }
+                .gte-cal-row.gte-cal-now { background: #e8f0fe; }
+                .gte-cal-row.gte-cal-past { opacity: 0.55; }
+                .gte-cal-dot {
+                    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+                    transform: translateY(-1px);
+                }
+                .gte-cal-time {
+                    font-size: 12px; color: #5f6368; white-space: nowrap;
+                    min-width: 78px; flex-shrink: 0; font-variant-numeric: tabular-nums;
+                }
+                .gte-cal-summary { flex: 1; min-width: 0; word-break: break-word; font-weight: 500; }
+                .gte-cal-empty {
+                    padding: 6px 10px; font-size: 13px; color: #5f6368;
+                    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                }
+                .gte-cal-empty-sub { padding: 3px 10px 6px; font-size: 12px; color: #80868b; }
+                .gte-cal-err { padding: 6px 10px; font-size: 12px; color: #b3261e; word-break: break-word; }
+                .gte-cal-upcoming { margin-top: 6px; padding-top: 6px; border-top: 1px solid #e0e3e7; }
+                .gte-cal-day-hdr {
+                    display: flex; align-items: center; justify-content: space-between;
+                    padding: 8px 8px 3px; font-size: 11.5px; font-weight: 600;
+                    color: #444746; letter-spacing: 0.01em;
+                }
+                .gte-cal-day-hdr:first-child { padding-top: 2px; }
+                .gte-cal-day-count { font-size: 11px; font-weight: 500; color: #80868b; }
+                .gte-cal-toggle-bar {
+                    display: flex; align-items: center; justify-content: space-between;
+                    padding: 7px 14px; border-top: 1px solid #eef0f2;
+                    font-size: 12px; font-weight: 500; color: #0b57d0;
+                    cursor: pointer; user-select: none; flex-shrink: 0; background: #fff;
+                }
+                .gte-cal-toggle-bar:hover { background: #f4f8ff; }
+                .gte-cal-cfg {
+                    padding: 10px 12px; border-top: 1px solid #eef0f2; background: #f8f9fa;
+                    flex-shrink: 0; display: flex; flex-direction: column; gap: 8px;
+                }
+                .gte-cal-cfg-hint { font-size: 11.5px; color: #444746; line-height: 1.4; }
+                .gte-cal-src-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+                .gte-cal-src-item {
+                    display: flex; flex-direction: column; gap: 4px; padding: 6px;
+                    background: #fff; border: 1px solid #dadce0; border-radius: 10px;
+                }
+                .gte-cal-src-top { display: flex; align-items: center; gap: 6px; }
+                .gte-cal-color {
+                    width: 22px; height: 22px; padding: 0; border: none; background: transparent;
+                    cursor: pointer; flex-shrink: 0;
+                }
+                .gte-cal-input {
+                    width: 100%; box-sizing: border-box; height: 26px; padding: 0 8px;
+                    border: 1px solid #d0d3d6; border-radius: 6px; font-size: 12px;
+                    font-family: inherit; background: #fff; color: #1f1f1f;
+                }
+                .gte-cal-input-url { font-family: monospace; font-size: 11px; }
+                .gte-cal-rm-btn {
+                    width: 22px; height: 22px; border: none; border-radius: 50%;
+                    background: transparent; color: #5f6368; cursor: pointer;
+                    font-size: 14px; line-height: 1; flex-shrink: 0;
+                }
+                .gte-cal-rm-btn:hover { background: rgba(0,0,0,0.08); color: #1f1f1f; }
+                .gte-cal-cfg-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+                .gte-cal-cfg-bar-right { display: flex; gap: 6px; }
+                .gte-cal-btn {
+                    height: 28px; padding: 0 11px; border-radius: 100px; border: 1px solid #c4c7c5;
+                    background: #fff; color: #1f1f1f; font-family: inherit; font-size: 12px;
+                    font-weight: 500; cursor: pointer;
+                }
+                .gte-cal-btn:hover { background: #f1f3f4; }
+                .gte-cal-btn-primary { background: #0b57d0; border-color: #0b57d0; color: #fff; }
+                .gte-cal-btn-primary:hover { background: #0842a0; }
+            `;
+            document.head.appendChild(s);
+        }
+
+        function normalizeFeedUrl(u) {
+            return (u || '').trim().replace(/^webcal:\/\//i, 'https://');
+        }
+
+        function parseLegacyFeedSpec(raw) {
+            const out = [];
+            const lines = (raw || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('//'));
+            lines.forEach((line, idx) => {
+                const parts = line.split('|').map(p => p.trim());
+                let name = '', color = DEFAULT_COLORS[idx % DEFAULT_COLORS.length], url = '';
+                if (parts.length === 1) {
+                    url = parts[0];
+                } else if (parts.length === 2) {
+                    if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(parts[0])) color = parts[0];
+                    else name = parts[0];
+                    url = parts[1];
+                } else {
+                    name = parts[0];
+                    if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(parts[1])) color = parts[1];
+                    url = parts.slice(2).join('|');
+                }
+                url = normalizeFeedUrl(url);
+                if (/^https?:\/\//i.test(url)) out.push({ name, color, url });
+            });
+            return out;
+        }
+
+        function loadSavedSources() {
+            try {
+                const raw = localStorage.getItem(STORE_SOURCES);
+                if (raw) {
+                    const arr = JSON.parse(raw);
+                    if (Array.isArray(arr)) {
+                        return arr.map((s, i) => ({
+                            name: String(s.name || ''),
+                            color: /^#[0-9a-f]{6}$/i.test(s.color || '') ? s.color : DEFAULT_COLORS[i % DEFAULT_COLORS.length],
+                            url: normalizeFeedUrl(s.url),
+                        })).filter(s => /^https?:\/\//i.test(s.url));
+                    }
+                }
+                const legacy = localStorage.getItem(LEGACY_STORE_URLS);
+                if (legacy) return parseLegacyFeedSpec(legacy);
+            } catch (_) { /* ignore */ }
+            return [];
+        }
+
+        function saveSources(list) {
+            const clean = (list || []).map((s, i) => ({
+                name: (s.name || '').trim(),
+                color: /^#[0-9a-f]{6}$/i.test(s.color || '') ? s.color : DEFAULT_COLORS[i % DEFAULT_COLORS.length],
+                url: normalizeFeedUrl(s.url),
+            })).filter(s => /^https?:\/\//i.test(s.url));
+            try { localStorage.setItem(STORE_SOURCES, JSON.stringify(clean)); } catch (_) { /* ignore */ }
+        }
+
+        function getConfiguredFeeds() {
+            const fromCfg = (CFG.calendarUrls || []).map((entry, idx) => {
+                if (typeof entry === 'string') {
+                    return { name: '', color: DEFAULT_COLORS[idx % DEFAULT_COLORS.length], url: normalizeFeedUrl(entry) };
+                }
+                return {
+                    name: entry.name || '',
+                    color: entry.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length],
+                    url: normalizeFeedUrl(entry.url),
+                };
+            }).filter(f => /^https?:\/\//i.test(f.url));
+
+            const fromStorage = loadSavedSources();
+            const seen = new Set();
+            const merged = [];
+            for (const f of [...fromStorage, ...fromCfg]) {
+                if (seen.has(f.url)) continue;
+                seen.add(f.url);
+                merged.push(f);
+            }
+            return merged;
+        }
+
+        function fetchText(url) {
+            return new Promise((resolve, reject) => {
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url,
+                    nocache: true,
+                    timeout: 15000,
+                    onload: r => (r.status >= 200 && r.status < 300)
+                        ? resolve(r.responseText)
+                        : reject(new Error(`HTTP ${r.status}`)),
+                    onerror: () => reject(new Error('Network error (check URL / Tampermonkey domain permission)')),
+                    ontimeout: () => reject(new Error('Request timed out')),
+                });
+            });
+        }
+
+        // --- Built-in RFC 5545 ICS parser (VEVENT only) ---
+        function splitPropLine(line) {
+            let inQuote = false;
+            let colon = -1;
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (ch === '"') inQuote = !inQuote;
+                else if (ch === ':' && !inQuote) { colon = i; break; }
+            }
+            if (colon < 0) return null;
+            const left = line.slice(0, colon);
+            const value = line.slice(colon + 1);
+            const semi = left.split(';');
+            const name = semi[0].toUpperCase();
+            const params = {};
+            for (let i = 1; i < semi.length; i++) {
+                const eq = semi[i].indexOf('=');
+                if (eq > 0) {
+                    params[semi[i].slice(0, eq).toUpperCase()] = semi[i].slice(eq + 1).replace(/^"|"$/g, '');
+                }
+            }
+            return { name, params, value };
+        }
+
+        const unescapeIcs = s => (s || '').replace(/\\([\\,;nN])/g, (_, c) => (c === 'n' || c === 'N') ? '\n' : c);
+
+        function parseIcsDate(val, params) {
+            const v = (val || '').trim();
+            const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/.exec(v);
+            if (!m) return null;
+            const allDay = !m[4] || (params && (params.VALUE || '').toUpperCase() === 'DATE');
+            return {
+                y: +m[1], mo: +m[2], d: +m[3],
+                h: m[4] ? +m[4] : 0, mi: m[5] ? +m[5] : 0, s: m[6] ? +m[6] : 0,
+                utc: !!m[7],
+                tzid: (params && params.TZID) || null,
+                allDay,
+            };
+        }
+
+        function getTzFormatter(tzid) {
+            if (tzFmtCache.has(tzid)) return tzFmtCache.get(tzid);
+            let fmt = null;
+            try {
+                fmt = new Intl.DateTimeFormat('en-US', {
+                    timeZone: tzid,
+                    year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', second: '2-digit',
+                    hourCycle: 'h23',
+                });
+            } catch (_) { fmt = null; }
+            tzFmtCache.set(tzid, fmt);
+            return fmt;
+        }
+
+        function zonedWallToDate(y, mo, d, h, mi, s, tzid) {
+            const fmt = tzid ? getTzFormatter(tzid) : null;
+            if (!fmt) return new Date(y, mo - 1, d, h, mi, s);
+            const utcGuess = Date.UTC(y, mo - 1, d, h, mi, s);
+            const offsetAt = ms => {
+                const p = {};
+                for (const part of fmt.formatToParts(new Date(ms))) {
+                    if (part.type !== 'literal') p[part.type] = +part.value;
+                }
+                return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - ms;
+            };
+            const off1 = offsetAt(utcGuess);
+            let target = utcGuess - off1;
+            const off2 = offsetAt(target);
+            if (off2 !== off1) target = utcGuess - off2;
+            return new Date(target);
+        }
+
+        function icsDateToJs(dt) {
+            if (dt.allDay) return new Date(dt.y, dt.mo - 1, dt.d, 0, 0, 0, 0);
+            if (dt.utc) return new Date(Date.UTC(dt.y, dt.mo - 1, dt.d, dt.h, dt.mi, dt.s));
+            if (dt.tzid) return zonedWallToDate(dt.y, dt.mo, dt.d, dt.h, dt.mi, dt.s, dt.tzid);
+            return new Date(dt.y, dt.mo - 1, dt.d, dt.h, dt.mi, dt.s);
+        }
+
+        function withCalendarDate(template, y, mo, d) {
+            return icsDateToJs({ ...template, y, mo, d });
+        }
+
+        function parseDurationMs(val) {
+            const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec((val || '').trim());
+            if (!m) return 0;
+            const sign = m[1] === '-' ? -1 : 1;
+            const ms = ((+(m[2] || 0) * 7 + +(m[3] || 0)) * 86400 + +(m[4] || 0) * 3600 + +(m[5] || 0) * 60 + +(m[6] || 0)) * 1000;
+            return sign * ms;
+        }
+
+        function occKey(jsDate, allDay) {
+            if (allDay) return `${jsDate.getFullYear()}-${jsDate.getMonth() + 1}-${jsDate.getDate()}`;
+            return String(Math.floor(jsDate.getTime() / 1000));
+        }
+
+        function dayNumUtc(y, mo, d) {
+            return Math.floor(Date.UTC(y, mo - 1, d) / 86400e3);
+        }
+
+        function utcPartsFromDayNum(dn) {
+            const d = new Date(dn * 86400e3);
+            return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate() };
+        }
+
+        function monthDaysForByDay(y, mo, tokens) {
+            const dim = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+            const days = new Set();
+            for (const tok of tokens) {
+                const m = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(tok);
+                if (!m) continue;
+                const nth = m[1] ? Number(m[1]) : 0;
+                const dow = DAY_MAP[m[2]];
+                const matches = [];
+                for (let d = 1; d <= dim; d++) {
+                    if (new Date(Date.UTC(y, mo - 1, d)).getUTCDay() === dow) matches.push(d);
+                }
+                if (nth === 0) matches.forEach(d => days.add(d));
+                else if (nth > 0 && matches[nth - 1]) days.add(matches[nth - 1]);
+                else if (nth < 0 && matches[matches.length + nth]) days.add(matches[matches.length + nth]);
+            }
+            return Array.from(days).sort((a, b) => a - b);
+        }
+
+        function expandRrule(ev, durMs, windowStart, windowEnd, excludedKeys, emit) {
+            const rule = {};
+            for (const part of ev.rrule.split(';')) {
+                const eq = part.indexOf('=');
+                if (eq > 0) rule[part.slice(0, eq).toUpperCase()] = part.slice(eq + 1).toUpperCase();
+            }
+            const freq = rule.FREQ;
+            if (!freq) return;
+
+            const interval = Math.max(1, parseInt(rule.INTERVAL || '1', 10) || 1);
+            const maxCount = rule.COUNT ? (parseInt(rule.COUNT, 10) || 0) : Infinity;
+            let untilMs = Infinity;
+            if (rule.UNTIL) {
+                const u = parseIcsDate(rule.UNTIL, null);
+                if (u) {
+                    const uJs = icsDateToJs(u);
+                    untilMs = u.allDay ? uJs.getTime() + 86400e3 - 1 : uJs.getTime();
+                }
+            }
+
+            const startJs = icsDateToJs(ev.dtstart);
+            const startDn = dayNumUtc(ev.dtstart.y, ev.dtstart.mo, ev.dtstart.d);
+            const winStartMs = windowStart.getTime() - Math.max(durMs, 86400e3);
+            const winStartDate = new Date(winStartMs);
+            const winStartDn = dayNumUtc(winStartDate.getFullYear(), winStartDate.getMonth() + 1, winStartDate.getDate()) - 1;
+            const endLimitMs = Math.min(windowEnd.getTime(), untilMs + 1);
+            if (startJs.getTime() >= endLimitMs) return;
+
+            let seenCount = 0;
+            const hasCount = Number.isFinite(maxCount);
+
+            function testDate(y, mo, d) {
+                const s = withCalendarDate(ev.dtstart, y, mo, d);
+                if (s.getTime() < startJs.getTime()) return true;
+                if (s.getTime() > untilMs || s.getTime() >= windowEnd.getTime()) return false;
+                seenCount++;
+                if (seenCount > maxCount) return false;
+                if (!excludedKeys.has(occKey(s, ev.dtstart.allDay))) {
+                    const e = new Date(s.getTime() + durMs);
+                    emit(s, e);
+                }
+                return seenCount < maxCount;
+            }
+
+            if (freq === 'DAILY') {
+                const byDays = rule.BYDAY ? new Set(rule.BYDAY.split(',').map(t => DAY_MAP[t.slice(-2)])) : null;
+                let step = (!hasCount && !byDays && winStartDn > startDn)
+                    ? Math.max(0, Math.floor((winStartDn - startDn) / interval) - 1) : 0;
+                for (let g = 0; g < 20000; g++, step++) {
+                    const dn = startDn + step * interval;
+                    const p = utcPartsFromDayNum(dn);
+                    if (byDays && !byDays.has(new Date(dn * 86400e3).getUTCDay())) continue;
+                    if (!testDate(p.y, p.mo, p.d)) break;
+                }
+            } else if (freq === 'WEEKLY') {
+                const wkst = DAY_MAP[rule.WKST] ?? 1;
+                const startDow = new Date(startDn * 86400e3).getUTCDay();
+                const week0Start = startDn - ((startDow - wkst + 7) % 7);
+                const byDays = (rule.BYDAY ? rule.BYDAY.split(',').map(t => DAY_MAP[t.slice(-2)]).filter(n => n !== undefined) : [startDow])
+                    .sort((a, b) => ((a - wkst + 7) % 7) - ((b - wkst + 7) % 7));
+                const uniqDays = Array.from(new Set(byDays));
+
+                let w = (!hasCount && winStartDn > week0Start)
+                    ? Math.max(0, Math.floor((winStartDn - week0Start) / (interval * 7)) - 1) : 0;
+                for (let g = 0; g < 5000; g++, w++) {
+                    const wStart = week0Start + w * interval * 7;
+                    let keepGoing = true;
+                    for (const dow of uniqDays) {
+                        const dn = wStart + ((dow - wkst + 7) % 7);
+                        if (dn < startDn) continue;
+                        const p = utcPartsFromDayNum(dn);
+                        if (!testDate(p.y, p.mo, p.d)) { keepGoing = false; break; }
+                    }
+                    if (!keepGoing) break;
+                }
+            } else if (freq === 'MONTHLY') {
+                const startTotalM = ev.dtstart.y * 12 + (ev.dtstart.mo - 1);
+                const winTotalM = winStartDate.getFullYear() * 12 + winStartDate.getMonth();
+                let step = (!hasCount && winTotalM > startTotalM)
+                    ? Math.max(0, Math.floor((winTotalM - startTotalM) / interval) - 1) : 0;
+                const byDayToks = rule.BYDAY ? rule.BYDAY.split(',') : null;
+                const byMonthDays = rule.BYMONTHDAY ? rule.BYMONTHDAY.split(',').map(Number).filter(Boolean) : null;
+
+                for (let g = 0; g < 2000; g++, step++) {
+                    const totalM = startTotalM + step * interval;
+                    const y = Math.floor(totalM / 12);
+                    const mo = (totalM % 12) + 1;
+                    const dim = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+                    let days;
+                    if (byDayToks) {
+                        days = monthDaysForByDay(y, mo, byDayToks);
+                    } else if (byMonthDays) {
+                        days = byMonthDays.map(n => n > 0 ? n : dim + 1 + n).filter(d => d >= 1 && d <= dim).sort((a, b) => a - b);
+                    } else {
+                        days = ev.dtstart.d <= dim ? [ev.dtstart.d] : [];
+                    }
+                    let keepGoing = true;
+                    for (const d of days) {
+                        if (!testDate(y, mo, d)) { keepGoing = false; break; }
+                    }
+                    if (!keepGoing) break;
+                    if (new Date(y, mo - 1, 1) >= windowEnd) break;
+                }
+            } else if (freq === 'YEARLY') {
+                let y = ev.dtstart.y;
+                if (!hasCount && winStartDate.getFullYear() > y) {
+                    const steps = Math.max(0, Math.floor((winStartDate.getFullYear() - y) / interval) - 1);
+                    y += steps * interval;
+                }
+                const months = rule.BYMONTH ? rule.BYMONTH.split(',').map(Number).filter(m => m >= 1 && m <= 12).sort((a, b) => a - b) : [ev.dtstart.mo];
+                const byDayToks = rule.BYDAY ? rule.BYDAY.split(',') : null;
+                const byMonthDays = rule.BYMONTHDAY ? rule.BYMONTHDAY.split(',').map(Number).filter(Boolean) : null;
+
+                for (let g = 0; g < 400; g++, y += interval) {
+                    let keepGoing = true;
+                    for (const mo of months) {
+                        const dim = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+                        let days;
+                        if (byDayToks) days = monthDaysForByDay(y, mo, byDayToks);
+                        else if (byMonthDays) days = byMonthDays.map(n => n > 0 ? n : dim + 1 + n).filter(d => d >= 1 && d <= dim).sort((a, b) => a - b);
+                        else days = ev.dtstart.d <= dim ? [ev.dtstart.d] : [];
+
+                        for (const d of days) {
+                            if (!testDate(y, mo, d)) { keepGoing = false; break; }
+                        }
+                        if (!keepGoing) break;
+                    }
+                    if (!keepGoing || y > windowEnd.getFullYear() + 1) break;
+                }
+            }
+        }
+
+        function parseEventsInWindow(icsText, feed, windowStart, windowEnd) {
+            const lines = (icsText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n[ \t]/g, '').split('\n');
+            const rawVevents = [];
+            let cur = null;
+            let skipSub = 0;
+
+            for (const line of lines) {
+                if (!line) continue;
+                const up = line.trim().toUpperCase();
+                if (up === 'BEGIN:VEVENT') { cur = { exdates: [], categories: [], xProps: [] }; skipSub = 0; continue; }
+                if (up === 'END:VEVENT') { if (cur && cur.dtstart) rawVevents.push(cur); cur = null; continue; }
+                if (!cur) continue;
+                if (up.startsWith('BEGIN:')) { skipSub++; continue; }
+                if (up.startsWith('END:')) { if (skipSub > 0) skipSub--; continue; }
+                if (skipSub > 0) continue;
+
+                const prop = splitPropLine(line);
+                if (!prop) continue;
+                const { name, params, value } = prop;
+                if (name === 'UID') cur.uid = value.trim();
+                else if (name === 'SUMMARY') cur.summary = unescapeIcs(value).trim();
+                else if (name === 'LOCATION') cur.location = unescapeIcs(value).trim();
+                else if (name === 'DESCRIPTION') cur.description = unescapeIcs(value).trim();
+                else if (name === 'STATUS') cur.status = value.trim().toUpperCase();
+                else if (name === 'CATEGORIES') cur.categories.push(...value.split(',').map(c => c.trim()).filter(Boolean));
+                else if (name === 'RRULE') cur.rrule = value.trim();
+                else if (name === 'DURATION') cur.duration = value.trim();
+                else if (name === 'DTSTART') cur.dtstart = parseIcsDate(value, params);
+                else if (name === 'DTEND') cur.dtend = parseIcsDate(value, params);
+                else if (name === 'RECURRENCE-ID') cur.recurrenceId = parseIcsDate(value, params);
+                else if (name === 'EXDATE') {
+                    for (const part of value.split(',')) {
+                        const d = parseIcsDate(part, params);
+                        if (d) cur.exdates.push(d);
+                    }
+                } else if (name.startsWith('X-')) {
+                    cur.xProps.push(`${name}=${value.trim().slice(0, 60)}`);
+                }
+            }
+
+            const overriddenByUid = new Map();
+            for (const ev of rawVevents) {
+                if (!ev.recurrenceId || !ev.uid) continue;
+                if (!overriddenByUid.has(ev.uid)) overriddenByUid.set(ev.uid, new Set());
+                overriddenByUid.get(ev.uid).add(occKey(icsDateToJs(ev.recurrenceId), ev.recurrenceId.allDay));
+            }
+
+            const found = [];
+            const seenDedup = new Set();
+
+            for (const ev of rawVevents) {
+                if (ev.status === 'CANCELLED') continue;
+                const s0 = icsDateToJs(ev.dtstart);
+                let durMs = 0;
+                if (ev.dtend) durMs = Math.max(0, icsDateToJs(ev.dtend).getTime() - s0.getTime());
+                else if (ev.duration) durMs = Math.max(0, parseDurationMs(ev.duration));
+                else if (ev.dtstart.allDay) durMs = 86400e3;
+
+                const emit = (s, e) => {
+                    const overlaps = s.getTime() === e.getTime()
+                        ? (s >= windowStart && s < windowEnd)
+                        : (s < windowEnd && e > windowStart);
+                    if (!overlaps) return;
+
+                    const dedup = `${ev.uid || ev.summary}|${s.getTime()}|${ev.dtstart.allDay ? 1 : 0}`;
+                    if (seenDedup.has(dedup)) return;
+                    seenDedup.add(dedup);
+
+                    found.push({
+                        uid: ev.uid || '',
+                        summary: ev.summary || '(No title)',
+                        location: ev.location || '',
+                        description: ev.description || '',
+                        categories: ev.categories || [],
+                        xProps: ev.xProps || [],
+                        start: s,
+                        end: e,
+                        allDay: ev.dtstart.allDay,
+                        calName: feed.name,
+                        color: feed.color,
+                    });
+                };
+
+                if (!ev.rrule || ev.recurrenceId) {
+                    emit(s0, new Date(s0.getTime() + durMs));
+                } else {
+                    const excluded = new Set(overriddenByUid.get(ev.uid) || []);
+                    for (const ex of ev.exdates) excluded.add(occKey(icsDateToJs(ex), ex.allDay));
+                    expandRrule(ev, durMs, windowStart, windowEnd, excluded, emit);
+                }
+            }
+
+            return found;
+        }
+
+        // --- Exclude task-like items so only real calendar events appear ---
+        function getTaskFilterReason(ev) {
+            if (!CFG.hideCalendarTasks) return '';
+            const sum = (ev.summary || '').trim();
+            if (/^(?:task|ülesanne)\s*:/i.test(sum)) return 'summary-task-prefix';
+            if (/^(?:☐|☑|✅|✓|✔|\[\s?[xX]?\s?\])\s*/u.test(sum)) return 'summary-checkbox';
+            if (CFG.hidePriorityPrefixedEvents && /^(?:🔴|🟡|🟢|🔵)\s*/u.test(sum)) return 'priority-dot';
+            if (/(^|[_.-])(g?tasks?|reminders?)([_.-]|@|$)/i.test(ev.uid || '')) return 'uid-task';
+            if ((ev.categories || []).some(c => /\b(tasks?|to-?do|ülesan)/i.test(c))) return 'category-task';
+            if ((ev.xProps || []).some(p => /X-[A-Z0-9-]*(?:TASK|TODO)/i.test(p))) return 'xprop-task';
+            if (/tasks\.google\.com/i.test(ev.description || '')) return 'desc-google-tasks';
+
+            if (pageTaskTitles.size > 0) {
+                const nFull = normalizeTitle(sum);
+                const nStrip = normalizeTitle(stripPriorityPrefix(sum));
+                if ((nFull && pageTaskTitles.has(nFull)) || (nStrip && pageTaskTitles.has(nStrip))) {
+                    return 'matches-page-task';
+                }
+            }
+            return '';
+        }
+
+        function recomputeFilteredEvents() {
+            events = rawEvents.filter(ev => !getTaskFilterReason(ev));
+        }
+
+        function setPageTaskTitles(titleSet) {
+            if (!IS_STANDALONE_TASKS || !CFG.todayEvents) return;
+            const sig = Array.from(titleSet).sort().join('\u0001');
+            if (sig === pageTaskSig) return;
+            pageTaskSig = sig;
+            pageTaskTitles = titleSet;
+            if (rawEvents.length > 0) {
+                const prevLen = events.length;
+                recomputeFilteredEvents();
+                if (events.length !== prevLen || document.getElementById(CARD_ID)) {
+                    render();
+                }
+            }
+        }
+
+        const fmtClock = d => d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+        function formatTimeForDay(ev, dayStart, dayEnd) {
+            if (ev.allDay) return 'All day';
+            if (ev.start < dayStart && ev.end >= dayEnd) return 'All day';
+            if (ev.start < dayStart && ev.end < dayEnd) return `→ ${fmtClock(ev.end)}`;
+            if (ev.start >= dayStart && ev.end > dayEnd) return `${fmtClock(ev.start)} →`;
+            return ev.end.getTime() === ev.start.getTime()
+                ? fmtClock(ev.start)
+                : `${fmtClock(ev.start)}–${fmtClock(ev.end)}`;
+        }
+
+        function bucketEventsByDay(list, todayStart, lookaheadDays) {
+            const buckets = [];
+            for (let offset = 0; offset <= lookaheadDays; offset++) {
+                const start = addDays(todayStart, offset);
+                const end = addDays(todayStart, offset + 1);
+                const dayEvents = list.filter(ev =>
+                    ev.start.getTime() === ev.end.getTime()
+                        ? (ev.start >= start && ev.start < end)
+                        : (ev.start < end && ev.end > start)
+                );
+                dayEvents.sort((a, b) => {
+                    const aAll = a.allDay || (a.start < start && a.end >= end);
+                    const bAll = b.allDay || (b.start < start && b.end >= end);
+                    if (aAll !== bAll) return aAll ? -1 : 1;
+                    const aStart = Math.max(a.start.getTime(), start.getTime());
+                    const bStart = Math.max(b.start.getTime(), start.getTime());
+                    if (aStart !== bStart) return aStart - bStart;
+                    return a.summary.localeCompare(b.summary);
+                });
+                buckets.push({ offset, start, end, events: dayEvents });
+            }
+            return buckets;
+        }
+
+        function formatDayHeader(dayStart, offset) {
+            const dateStr = dayStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+            if (offset === 1) return `Tomorrow · ${dateStr}`;
+            return dateStr;
+        }
+
+        async function refresh(force) {
+            if (!IS_STANDALONE_TASKS) return;
+            const feeds = getConfiguredFeeds();
+            const todayStart = startOfToday();
+            const todayKey = localDayKey(todayStart);
+            const stale = (Date.now() - lastFetchAt) > CFG.calendarRefreshMin * 60e3 || lastFetchDay !== todayKey;
+            if (!force && (loading || (!stale && lastFetchAt > 0))) return;
+
+            if (!feeds.length) {
+                rawEvents = [];
+                events = [];
+                feedWarnings = [];
+                lastFetchAt = Date.now();
+                lastFetchDay = todayKey;
+                render();
+                return;
+            }
+
+            loading = true;
+            feedWarnings = [];
+            render();
+
+            const lookahead = Math.max(1, CFG.calendarLookaheadDays || 7);
+            const windowEnd = addDays(todayStart, 1 + lookahead);
+
+            try {
+                const settled = await Promise.allSettled(feeds.map(async (feed, idx) => {
+                    const ics = await fetchText(feed.url);
+                    return { feed, items: parseEventsInWindow(ics, feed, todayStart, windowEnd), idx };
+                }));
+
+                const all = [];
+                const warnings = [];
+                settled.forEach((res, idx) => {
+                    if (res.status === 'fulfilled') {
+                        all.push(...res.value.items);
+                    } else {
+                        const label = feeds[idx].name || `Source ${idx + 1}`;
+                        warnings.push(`${label}: ${res.reason?.message || res.reason}`);
+                        log('Calendar feed error', label, res.reason);
+                    }
+                });
+
+                all.sort((a, b) => {
+                    if (a.allDay !== b.allDay) return a.allDay ? -1 : 1;
+                    const diff = a.start.getTime() - b.start.getTime();
+                    return diff !== 0 ? diff : a.summary.localeCompare(b.summary);
+                });
+
+                rawEvents = all;
+                feedWarnings = warnings;
+                recomputeFilteredEvents();
+                lastFetchAt = Date.now();
+                lastFetchDay = todayKey;
+            } finally {
+                loading = false;
+                render();
+            }
+        }
+
+        function ensureCard() {
+            injectCalStyles();
+            if (!document.body) return null;
+            let card = document.getElementById(CARD_ID);
+            if (!card) {
+                card = document.createElement('div');
+                card.id = CARD_ID;
+                document.body.appendChild(card);
+            }
+            return card;
+        }
+
+        function openSettings() {
+            const saved = loadSavedSources();
+            draftSources = saved.map(s => ({ ...s }));
+            while (draftSources.length < 2) {
+                const idx = draftSources.length;
+                draftSources.push({
+                    name: idx === 0 ? 'Calendar 1' : 'Calendar 2',
+                    color: DEFAULT_COLORS[idx % DEFAULT_COLORS.length],
+                    url: '',
+                });
+            }
+            settingsOpen = true;
+            render();
+        }
+
+        function buildEventRow(ev, bucket, now) {
+            const row = document.createElement('div');
+            row.className = 'gte-cal-row';
+            if (bucket.offset === 0 && !ev.allDay) {
+                if (now >= ev.start.getTime() && now < ev.end.getTime()) row.classList.add('gte-cal-now');
+                else if (now >= ev.end.getTime()) row.classList.add('gte-cal-past');
+            }
+
+            const timeLabel = formatTimeForDay(ev, bucket.start, bucket.end);
+            const tipParts = [ev.calName, timeLabel, ev.location].filter(Boolean);
+            if (tipParts.length) row.title = tipParts.join(' · ');
+
+            const dot = document.createElement('span');
+            dot.className = 'gte-cal-dot';
+            dot.style.backgroundColor = ev.color;
+
+            const time = document.createElement('span');
+            time.className = 'gte-cal-time';
+            time.textContent = timeLabel;
+
+            const sum = document.createElement('span');
+            sum.className = 'gte-cal-summary';
+            sum.textContent = ev.summary;
+
+            row.append(dot, time, sum);
+            return row;
+        }
+
+        function render() {
+            if (!CFG.todayEvents || !IS_STANDALONE_TASKS) {
+                const existing = document.getElementById(CARD_ID);
+                if (existing) existing.remove();
+                return;
+            }
+
+            const card = ensureCard();
+            if (!card) return;
+            card.style.display = '';
+
+            const feeds = getConfiguredFeeds();
+            const now = Date.now();
+            const todayStart = startOfToday();
+            const lookahead = Math.max(1, CFG.calendarLookaheadDays || 7);
+            const buckets = bucketEventsByDay(events, todayStart, lookahead);
+            const todayBucket = buckets[0];
+            const upcomingBuckets = buckets.slice(1);
+            const upcomingCount = upcomingBuckets.reduce((sum, b) => sum + b.events.length, 0);
+            const todayLabel = todayStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+
+            card.replaceChildren();
+
+            // Header
+            const hdr = document.createElement('div');
+            hdr.className = 'gte-cal-hdr';
+            hdr.title = expanded ? 'Show today only' : `Show next ${lookahead} days`;
+            hdr.addEventListener('click', () => setExpanded(!expanded));
+
+            const hdrLeft = document.createElement('div');
+            hdrLeft.className = 'gte-cal-hdr-left';
+            const title = document.createElement('span');
+            title.className = 'gte-cal-title';
+            title.textContent = '📅 Today';
+            const dateSpan = document.createElement('span');
+            dateSpan.className = 'gte-cal-date';
+            dateSpan.textContent = todayLabel;
+            hdrLeft.append(title, dateSpan);
+
+            if (feeds.length && !loading) {
+                const badge = document.createElement('span');
+                badge.className = 'gte-cal-badge';
+                badge.textContent = String(todayBucket.events.length);
+                hdrLeft.appendChild(badge);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'gte-cal-actions';
+            actions.addEventListener('click', e => e.stopPropagation());
+
+            const refBtn = document.createElement('button');
+            refBtn.type = 'button';
+            refBtn.className = 'gte-cal-icon-btn';
+            refBtn.title = 'Refresh calendar events';
+            refBtn.textContent = loading ? '…' : '↻';
+            refBtn.addEventListener('click', () => refresh(true));
+
+            const openLink = document.createElement('a');
+            openLink.className = 'gte-cal-icon-btn';
+            openLink.href = 'https://calendar.google.com/calendar/u/0/r/day';
+            openLink.target = '_blank';
+            openLink.rel = 'noopener';
+            openLink.title = 'Open Google Calendar';
+            openLink.textContent = '↗';
+
+            const cfgBtn = document.createElement('button');
+            cfgBtn.type = 'button';
+            cfgBtn.className = 'gte-cal-icon-btn';
+            cfgBtn.title = 'Calendar sources';
+            cfgBtn.textContent = '⚙';
+            cfgBtn.addEventListener('click', () => {
+                if (settingsOpen) { settingsOpen = false; draftSources = null; render(); }
+                else openSettings();
+            });
+
+            const expBtn = document.createElement('button');
+            expBtn.type = 'button';
+            expBtn.className = 'gte-cal-pill-btn' + (expanded ? ' gte-active' : '');
+            expBtn.title = expanded ? 'Show today only' : `Show next ${lookahead} days`;
+            expBtn.textContent = expanded ? `${lookahead}d ▴` : `+${lookahead}d ▾`;
+            expBtn.addEventListener('click', () => setExpanded(!expanded));
+
+            actions.append(refBtn, openLink, cfgBtn, expBtn);
+            hdr.append(hdrLeft, actions);
+            card.appendChild(hdr);
+
+            // Settings drawer (supports 2+ calendar sources)
+            if (settingsOpen && draftSources) {
+                const cfg = document.createElement('div');
+                cfg.className = 'gte-cal-cfg';
+
+                const hint = document.createElement('div');
+                hint.className = 'gte-cal-cfg-hint';
+                hint.textContent = 'Add your calendar iCal (.ics or webcal://) links below. Google Calendar: Settings → Calendar → Integrate calendar → Secret address in iCal format.';
+
+                const list = document.createElement('div');
+                list.className = 'gte-cal-src-list';
+
+                draftSources.forEach((src, idx) => {
+                    const item = document.createElement('div');
+                    item.className = 'gte-cal-src-item';
+
+                    const top = document.createElement('div');
+                    top.className = 'gte-cal-src-top';
+
+                    const col = document.createElement('input');
+                    col.type = 'color';
+                    col.className = 'gte-cal-color';
+                    col.value = src.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length];
+                    col.title = 'Calendar dot color';
+                    col.addEventListener('input', () => { src.color = col.value; });
+
+                    const nameIn = document.createElement('input');
+                    nameIn.type = 'text';
+                    nameIn.className = 'gte-cal-input';
+                    nameIn.placeholder = `Calendar ${idx + 1} name (optional)`;
+                    nameIn.value = src.name || '';
+                    nameIn.addEventListener('input', () => { src.name = nameIn.value; });
+
+                    const rmBtn = document.createElement('button');
+                    rmBtn.type = 'button';
+                    rmBtn.className = 'gte-cal-rm-btn';
+                    rmBtn.title = 'Remove source';
+                    rmBtn.textContent = '×';
+                    rmBtn.addEventListener('click', () => {
+                        draftSources.splice(idx, 1);
+                        if (draftSources.length === 0) {
+                            draftSources.push({ name: 'Calendar 1', color: DEFAULT_COLORS[0], url: '' });
+                        }
+                        render();
+                    });
+
+                    top.append(col, nameIn, rmBtn);
+
+                    const urlIn = document.createElement('input');
+                    urlIn.type = 'url';
+                    urlIn.className = 'gte-cal-input gte-cal-input-url';
+                    urlIn.placeholder = 'https://calendar.google.com/calendar/ical/.../basic.ics';
+                    urlIn.value = src.url || '';
+                    urlIn.addEventListener('input', () => { src.url = urlIn.value; });
+
+                    item.append(top, urlIn);
+                    list.appendChild(item);
+                });
+
+                const bar = document.createElement('div');
+                bar.className = 'gte-cal-cfg-bar';
+
+                const addSrc = document.createElement('button');
+                addSrc.type = 'button';
+                addSrc.className = 'gte-cal-btn';
+                addSrc.textContent = '+ Add source';
+                addSrc.addEventListener('click', () => {
+                    const i = draftSources.length;
+                    draftSources.push({
+                        name: `Calendar ${i + 1}`,
+                        color: DEFAULT_COLORS[i % DEFAULT_COLORS.length],
+                        url: '',
+                    });
+                    render();
+                });
+
+                const right = document.createElement('div');
+                right.className = 'gte-cal-cfg-bar-right';
+
+                const cancel = document.createElement('button');
+                cancel.type = 'button';
+                cancel.className = 'gte-cal-btn';
+                cancel.textContent = 'Cancel';
+                cancel.addEventListener('click', () => { settingsOpen = false; draftSources = null; render(); });
+
+                const save = document.createElement('button');
+                save.type = 'button';
+                save.className = 'gte-cal-btn gte-cal-btn-primary';
+                save.textContent = 'Save';
+                save.addEventListener('click', () => {
+                    saveSources(draftSources);
+                    settingsOpen = false;
+                    draftSources = null;
+                    refresh(true);
+                });
+
+                right.append(cancel, save);
+                bar.append(addSrc, right);
+                cfg.append(hint, list, bar);
+                card.appendChild(cfg);
+            }
+
+            // Body (Today is always visible; Next 7 days shown by default and hidden when Today filter is active)
+            const body = document.createElement('div');
+            body.className = 'gte-cal-body';
+
+            if (!feeds.length) {
+                const empty = document.createElement('div');
+                empty.className = 'gte-cal-empty';
+                const msg = document.createElement('span');
+                msg.textContent = 'No calendars linked yet.';
+                const addBtn = document.createElement('button');
+                addBtn.type = 'button';
+                addBtn.className = 'gte-cal-btn';
+                addBtn.textContent = 'Add calendars';
+                addBtn.addEventListener('click', openSettings);
+                empty.append(msg, addBtn);
+                body.appendChild(empty);
+                card.appendChild(body);
+                return;
+            }
+
+            for (const w of feedWarnings) {
+                const err = document.createElement('div');
+                err.className = 'gte-cal-err';
+                err.textContent = w;
+                body.appendChild(err);
+            }
+
+            if (loading && !events.length) {
+                const msg = document.createElement('div');
+                msg.className = 'gte-cal-empty';
+                msg.textContent = 'Loading calendar events…';
+                body.appendChild(msg);
+                card.appendChild(body);
+                return;
+            }
+
+            // --- Today's section (always shown) ---
+            if (todayBucket.events.length) {
+                for (const ev of todayBucket.events) {
+                    body.appendChild(buildEventRow(ev, todayBucket, now));
+                }
+            } else if (!feedWarnings.length) {
+                const msg = document.createElement('div');
+                msg.className = 'gte-cal-empty';
+                msg.textContent = 'No events scheduled for today.';
+                body.appendChild(msg);
+            }
+
+            // --- Next 7 days section (default open; hidden when Today filter is ON) ---
+            if (expanded) {
+                const upcoming = document.createElement('div');
+                upcoming.className = 'gte-cal-upcoming';
+
+                const visibleDays = CFG.showEmptyUpcomingDays
+                    ? upcomingBuckets
+                    : upcomingBuckets.filter(b => b.events.length > 0);
+
+                if (!visibleDays.length) {
+                    const msg = document.createElement('div');
+                    msg.className = 'gte-cal-empty';
+                    msg.textContent = `No events in the next ${lookahead} days.`;
+                    upcoming.appendChild(msg);
+                } else {
+                    for (const bucket of visibleDays) {
+                        const dayHdr = document.createElement('div');
+                        dayHdr.className = 'gte-cal-day-hdr';
+                        const lbl = document.createElement('span');
+                        lbl.textContent = formatDayHeader(bucket.start, bucket.offset);
+                        dayHdr.appendChild(lbl);
+
+                        if (bucket.events.length > 0) {
+                            const cnt = document.createElement('span');
+                            cnt.className = 'gte-cal-day-count';
+                            cnt.textContent = String(bucket.events.length);
+                            dayHdr.appendChild(cnt);
+                        }
+                        upcoming.appendChild(dayHdr);
+
+                        if (bucket.events.length) {
+                            for (const ev of bucket.events) {
+                                upcoming.appendChild(buildEventRow(ev, bucket, now));
+                            }
+                        } else {
+                            const none = document.createElement('div');
+                            none.className = 'gte-cal-empty-sub';
+                            none.textContent = 'No events';
+                            upcoming.appendChild(none);
+                        }
+                    }
+                }
+
+                body.appendChild(upcoming);
+            }
+
+            card.appendChild(body);
+
+            // Footer bar
+            const toggleBar = document.createElement('div');
+            toggleBar.className = 'gte-cal-toggle-bar';
+            toggleBar.addEventListener('click', () => setExpanded(!expanded));
+            const tLeft = document.createElement('span');
+            tLeft.textContent = expanded
+                ? `Hide next ${lookahead} days`
+                : `Next ${lookahead} days${upcomingCount ? ` (${upcomingCount})` : ''}`;
+            const tRight = document.createElement('span');
+            tRight.textContent = expanded ? '▴' : '▾';
+            toggleBar.append(tLeft, tRight);
+            card.appendChild(toggleBar);
+        }
+
+        function tick(todayFilterActive) {
+            if (!CFG.todayEvents || !IS_STANDALONE_TASKS) {
+                const existing = document.getElementById(CARD_ID);
+                if (existing) existing.remove();
+                return;
+            }
+            if (typeof todayFilterActive === 'boolean' && todayFilterActive !== lastTodayFilter) {
+                syncTodayFilter(todayFilterActive);
+            } else if (!document.getElementById(CARD_ID)) {
+                render();
+            }
+            refresh(false);
+        }
+
+        if (IS_STANDALONE_TASKS) {
+            PAGE_WIN.gteRefreshCalendar = () => refresh(true);
+            PAGE_WIN.gteDebugCalendar = () => {
+                const rows = rawEvents.map(ev => ({
+                    date: localDayKey(ev.start),
+                    source: ev.calName || ev.color,
+                    time: ev.allDay ? 'All day' : `${fmtClock(ev.start)}–${fmtClock(ev.end)}`,
+                    summary: ev.summary,
+                    uid: ev.uid,
+                    categories: (ev.categories || []).join(', '),
+                    hiddenReason: getTaskFilterReason(ev) || '(shown)',
+                }));
+                console.table(rows);
+                return rows;
+            };
+        }
+
+        return { tick, render, syncTodayFilter, setPageTaskTitles };
+    })();
+
+    // ======================================================================
+    // Module 3.5: Task image attachments (stored via GM_setValue across origins)
+    // ======================================================================
+    const TaskImages = (() => {
+        const STORE_KEY = 'gte-task-images-v1';
+        let cache = null;
+
+        function loadMap() {
+            if (cache) return cache;
+            try {
+                const raw = typeof GM_getValue === 'function'
+                    ? GM_getValue(STORE_KEY, '{}')
+                    : (localStorage.getItem(STORE_KEY) || '{}');
+                cache = JSON.parse(raw) || {};
+            } catch (_) {
+                cache = {};
+            }
+            return cache;
+        }
+
+        function saveMap() {
+            try {
+                const str = JSON.stringify(cache || {});
+                if (typeof GM_setValue === 'function') GM_setValue(STORE_KEY, str);
+                else localStorage.setItem(STORE_KEY, str);
+            } catch (err) {
+                console.warn('[GTE] Failed to save task image', err);
+            }
+        }
+
+        function getKeys(taskEl, title) {
+            const keys = [];
+            const idEl = taskEl.hasAttribute('data-id')
+                ? taskEl
+                : Array.from(taskEl.querySelectorAll('[data-id]'))
+                    .find(n => n.closest('div[role="listitem"]') === taskEl);
+            const rawId = idEl && idEl.getAttribute('data-id');
+            if (rawId) keys.push('id:' + rawId);
+            const norm = normalizeTitle(stripPriorityPrefix(title || ''));
+            if (norm) keys.push('t:' + norm);
+            return keys;
+        }
+
+        function get(taskEl, title) {
+            const map = loadMap();
+            for (const k of getKeys(taskEl, title)) {
+                if (map[k]) return { key: k, src: map[k] };
+            }
+            return null;
+        }
+
+        function set(taskEl, title, dataUrl) {
+            const map = loadMap();
+            const keys = getKeys(taskEl, title);
+            if (!keys.length) return;
+            map[keys[0]] = dataUrl;
+            saveMap();
+        }
+
+        function remove(taskEl, title) {
+            const map = loadMap();
+            let changed = false;
+            for (const k of getKeys(taskEl, title)) {
+                if (map[k]) { delete map[k]; changed = true; }
+            }
+            if (changed) saveMap();
+        }
+
+        function compressFile(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('Read failed'));
+                reader.onload = () => {
+                    const img = new Image();
+                    img.onerror = () => reject(new Error('Invalid image'));
+                    img.onload = () => {
+                        const max = CFG.taskImageMaxPx || 1000;
+                        let { width: w, height: h } = img;
+                        if (w > max || h > max) {
+                            const ratio = Math.min(max / w, max / h);
+                            w = Math.round(w * ratio);
+                            h = Math.round(h * ratio);
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+                        let out = canvas.toDataURL('image/webp', 0.82);
+                        if (!out.startsWith('data:image/webp')) out = canvas.toDataURL('image/jpeg', 0.82);
+                        resolve(out);
+                    };
+                    img.src = reader.result;
+                };
+                reader.readAsDataURL(file);
+            });
+        }
+
+        function injectStyles() {
+            if (document.getElementById('gte-img-styles')) return;
+            const s = document.createElement('style');
+            s.id = 'gte-img-styles';
+            s.textContent = `
+                .gt-task-img-wrap {
+                    position: relative; display: inline-block; align-self: flex-start; flex-shrink: 0;
+                    margin: 4px 0 6px 38px; max-width: 220px; border-radius: 10px; overflow: hidden;
+                    border: 1px solid #dadce0; background: #f8f9fa; line-height: 0;
+                }
+                .gt-task-img {
+                    display: block; max-width: 220px; max-height: 110px;
+                    width: auto; height: auto; object-fit: cover; cursor: zoom-in;
+                }
+                .gt-task-img-rm {
+                    position: absolute; top: 4px; right: 4px; width: 22px; height: 22px;
+                    border: none; border-radius: 50%; background: rgba(32,33,36,0.72);
+                    color: #fff; font-size: 14px; line-height: 1; cursor: pointer;
+                    display: flex; align-items: center; justify-content: center;
+                    opacity: 0; transition: opacity .15s ease;
+                }
+                .gt-task-img-wrap:hover .gt-task-img-rm { opacity: 1; }
+                .gt-task-img-rm:hover { background: rgba(179,38,30,0.92); }
+                #gte-img-lightbox {
+                    position: fixed; inset: 0; z-index: 99999;
+                    background: rgba(0,0,0,0.8); display: flex;
+                    align-items: center; justify-content: center;
+                    padding: 24px; cursor: zoom-out;
+                }
+                #gte-img-lightbox img {
+                    max-width: 92vw; max-height: 92vh; border-radius: 10px;
+                    box-shadow: 0 8px 32px rgba(0,0,0,0.45);
+                }
+            `;
+            document.head.appendChild(s);
+        }
+
+        function openLightbox(src) {
+            const existing = document.getElementById('gte-img-lightbox');
+            if (existing) existing.remove();
+            const overlay = document.createElement('div');
+            overlay.id = 'gte-img-lightbox';
+            const img = document.createElement('img');
+            img.src = src;
+            overlay.appendChild(img);
+            const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true); };
+            const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+            overlay.addEventListener('click', close);
+            document.addEventListener('keydown', onKey, true);
+            document.body.appendChild(overlay);
+        }
+
+        function renderForTask(taskEl, title) {
+            if (!CFG.taskImages) return;
+            injectStyles();
+            const found = get(taskEl, title);
+            const existing = taskEl.querySelector(':scope > .gt-task-img-wrap');
+
+            if (!found) {
+                if (existing) existing.remove();
+                return;
+            }
+            if (existing && existing.dataset.gteImgKey === found.key && existing.dataset.gteImgLen === String(found.src.length)) {
+                return;
+            }
+            if (existing) existing.remove();
+
+            const wrap = document.createElement('div');
+            wrap.className = 'gt-task-img-wrap';
+            wrap.dataset.gteImgKey = found.key;
+            wrap.dataset.gteImgLen = String(found.src.length);
+            wrap.addEventListener('mousedown', e => e.stopPropagation());
+
+            const img = document.createElement('img');
+            img.className = 'gt-task-img';
+            img.src = found.src;
+            img.alt = 'Task attachment';
+            img.title = 'Click to view full size';
+            img.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                openLightbox(found.src);
+            });
+
+            const rm = document.createElement('button');
+            rm.type = 'button';
+            rm.className = 'gt-task-img-rm';
+            rm.textContent = '×';
+            rm.title = 'Remove image';
+            rm.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                remove(taskEl, title);
+                wrap.remove();
+            });
+
+            wrap.append(img, rm);
+            const bar = taskEl.querySelector(':scope > .gt-priority-bar');
+            if (bar) taskEl.insertBefore(wrap, bar);
+            else taskEl.appendChild(wrap);
+        }
+
+        async function attachFile(taskEl, title, file) {
+            if (!file || !file.type.startsWith('image/')) return;
+            try {
+                const dataUrl = await compressFile(file);
+                set(taskEl, title, dataUrl);
+                renderForTask(taskEl, title);
+            } catch (err) {
+                console.warn('[GTE] Failed to attach image', err);
+            }
+        }
+
+        function pickForTask(taskEl, title) {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'image/*';
+            input.addEventListener('change', () => {
+                if (input.files && input.files[0]) attachFile(taskEl, title, input.files[0]);
+            });
+            input.click();
+        }
+
+        return { renderForTask, pickForTask, attachFile };
+    })();
+
+    // ======================================================================
+    // Module 4: Tasks Today filter, live emoji + #tag filters & priority chips
+    // ======================================================================
+    const TasksList = (() => {
+        let isTodayFilterActive = false;
+        let activeTag = null;
+        let activeEmoji = null;
+        let activeTaskEl = null;
+        let switchingToAll = false;
+        let lastInputAt = 0;
+
+        const PRIORITIES = [
+            { emoji: '🔴', text: 'P1', key: 'Digit1', hint: 'Alt+1' },
+            { emoji: '🟡', text: 'P2', key: 'Digit2', hint: 'Alt+2' },
+            { emoji: '🟢', text: 'P3', key: 'Digit3', hint: 'Alt+3' },
+            { emoji: '🔵', text: 'FU', key: 'Digit4', hint: 'Alt+4' },
+        ];
+        const PRIORITY_ORDER = new Map(PRIORITIES.map((p, i) => [p.emoji, i]));
+        const PRIORITY_LABEL = new Map(PRIORITIES.map(p => [p.emoji, p.text]));
+
+        const isAnyFilterActive = () => isTodayFilterActive || !!activeTag || !!activeEmoji;
+
+        const getTaskItems = () =>
+            Array.from(document.querySelectorAll('div[role="listitem"]'))
+                .filter(el => !el.closest('[role="navigation"], nav, aside, #gte-today-calendar-card'));
+
+        document.addEventListener('input', () => { lastInputAt = Date.now(); }, true);
+
+        function injectStyles() {
+            if (document.getElementById('gte-priority-styles')) return;
+            const style = document.createElement('style');
+            style.id = 'gte-priority-styles';
+            style.textContent = `
+                .gt-priority-bar { display:none !important; align-items:center; gap:6px; padding:6px 0 6px 38px;
+                    box-sizing:border-box; width:100%; font-family:"Google Sans",Roboto,sans-serif; }
+                .gt-priority-bar.gt-visible { display:flex !important; }
+                .gt-priority-btn { display:inline-flex !important; align-items:center !important; gap:5px !important;
+                    height:26px !important; padding:0 10px !important; border:1px solid #c4c7c5 !important;
+                    border-radius:8px !important; background:#fff !important; color:#444746 !important;
+                    font-family:"Google Sans",Roboto,sans-serif !important; font-size:12px !important;
+                    font-weight:500 !important; line-height:1 !important; cursor:pointer !important;
+                    user-select:none !important; transition:background-color .12s ease, border-color .12s ease !important; }
+                .gt-priority-btn:hover { background-color:#f1f3f4 !important; border-color:#8e918f !important; }
+                .gt-priority-btn:active { background-color:#e8eaed !important; }
+            `;
+            document.head.appendChild(style);
+        }
+
+        function isDetailsField(field) {
+            const lbl = ((field.getAttribute('placeholder') || '') + ' ' + (field.getAttribute('aria-label') || '')).toLowerCase();
+            return lbl.includes('detail') || lbl.includes('üksikasj');
+        }
+
+        function isSectionHeaderItem(el) {
+            if (el.querySelector('[role="checkbox"], input[type="checkbox"], button[aria-pressed], textarea, input')) return false;
+            const btns = Array.from(el.querySelectorAll('button, [role="button"]'))
+                .filter(b => !b.closest('.gt-priority-bar, .gt-task-img-wrap'));
+            if (btns.length > 0) return false;
+            const meta = getTaskMeta(el);
+            if (meta.tags.size > 0 || meta.emojis.size > 0) return false;
+            return true;
+        }
+
+        function isCompletedTask(el) {
+            if (el.querySelector('[aria-checked="true"], input[type="checkbox"]:checked')) return true;
+            const btns = el.querySelectorAll('button[aria-label], [role="button"][aria-label]');
+            for (const b of btns) {
+                if (b.closest('.gt-priority-bar, .gt-task-img-wrap')) continue;
+                const nested = b.closest('div[role="listitem"]');
+                if (nested && nested !== el) continue;
+                const lbl = (b.getAttribute('aria-label') || '').toLowerCase();
+                if (lbl.includes('uncompleted') || lbl.includes('incomplete') ||
+                    lbl.includes('lõpetamata') || lbl.includes('tegemata')) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function isAncestorVisible(el, cache) {
+            const p0 = el.parentElement;
+            if (!p0) return false;
+            if (cache && cache.has(p0)) return cache.get(p0);
+            let p = p0;
+            let ok = true;
+            while (p && p !== document.body) {
+                if (p.getAttribute('aria-hidden') === 'true') { ok = false; break; }
+                const s = getComputedStyle(p);
+                if (s.display === 'none' || s.visibility === 'hidden') { ok = false; break; }
+                p = p.parentElement;
+            }
+            if (cache) cache.set(p0, ok);
+            return ok;
+        }
+
+        // --- Selection tracking (which task shows the chips) ---
+        document.addEventListener('mousedown', e => {
+            if (!isTasksView()) return;
+            if (e.target.closest('[role="checkbox"], input[type="checkbox"], .gt-priority-bar, .gt-task-img-wrap, #gte-img-lightbox, div[role="dialog"], #gte-today-calendar-card, .' + MENU_CLASS)) return;
+            const item = e.target.closest('div[role="listitem"]');
+            activeTaskEl = item && !item.closest('[role="navigation"], nav, aside') && !isSectionHeaderItem(item) ? item : null;
+            updatePriorityBarVisibility();
+        }, true);
+
+        document.addEventListener('keydown', e => {
+            if (!isTasksView()) return;
+            if (e.key === 'Escape') {
+                activeTaskEl = null;
+                updatePriorityBarVisibility();
+                return;
+            }
+            if (CFG.priorityShortcuts && e.altKey && !e.ctrlKey && !e.metaKey && activeTaskEl && activeTaskEl.isConnected) {
+                const match = PRIORITIES.find(p => p.key === e.code);
+                if (match) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPriorityEmoji(activeTaskEl, match.emoji);
+                }
+            }
+        }, true);
+
+        document.addEventListener('paste', e => {
+            if (!CFG.taskImages || !isTasksView() || !activeTaskEl || !activeTaskEl.isConnected) return;
+            const items = e.clipboardData && e.clipboardData.items;
+            if (!items) return;
+            for (const item of items) {
+                if (item.type && item.type.startsWith('image/')) {
+                    const file = item.getAsFile();
+                    if (file) {
+                        e.preventDefault();
+                        TaskImages.attachFile(activeTaskEl, getTaskMeta(activeTaskEl).title, file);
+                        break;
+                    }
+                }
+            }
+        }, true);
+
+        function updatePriorityBarVisibility() {
+            document.querySelectorAll('div[role="listitem"] .gt-priority-bar').forEach(bar => {
+                const item = bar.closest('div[role="listitem"]');
+                bar.classList.toggle('gt-visible', !!activeTaskEl && item === activeTaskEl);
+            });
+        }
+
+        // --- Writing the emoji prefix into the title ---
+        function findEditableTitleField(taskEl) {
+            const candidates = Array.from(taskEl.querySelectorAll('*')).filter(el => {
+                if (el.closest('.gt-priority-bar, .gt-task-img-wrap') || !isVisible(el)) return false;
+                if (el.tagName === 'TEXTAREA') return true;
+                if (el.tagName === 'INPUT' && !['checkbox', 'hidden', 'button', 'submit'].includes(el.type)) return true;
+                return el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable);
+            });
+            const nonDetails = candidates.filter(el => !isDetailsField(el));
+            const pool = nonDetails.length ? nonDetails : candidates;
+            if (!pool.length) return null;
+            pool.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+            return pool[0];
+        }
+
+        function writeTitleValue(field, emoji) {
+            const isValueField = field.value !== undefined;
+            const current = (isValueField ? field.value : field.textContent) || '';
+            const stripped = stripPriorityPrefix(current);
+            const next = current.trimStart().startsWith(emoji) ? stripped : `${emoji} ${stripped}`;
+
+            focusNoScroll(field);
+            if (isValueField) {
+                field.select();
+                if (typeof field.setSelectionRange === 'function') field.setSelectionRange(0, current.length);
+                const ok = document.execCommand && document.execCommand('insertText', false, next);
+                if (!ok || field.value !== next) {
+                    const proto = field.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (setter) setter.call(field, next); else field.value = next;
+                }
+            } else {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(field);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                const ok = document.execCommand && document.execCommand('insertText', false, next);
+                if (!ok || (field.textContent || '') !== next) field.textContent = next;
+            }
+
+            field.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: next }));
+            field.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: next }));
+            field.dispatchEvent(new Event('change', { bubbles: true }));
+            field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
+            field.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
+        }
+
+        function setPriorityEmoji(taskEl, emoji) {
+            const field = findEditableTitleField(taskEl);
+            if (field) { writeTitleValue(field, emoji); return; }
+
+            const leaves = Array.from(taskEl.querySelectorAll('div, span')).filter(n =>
+                n.children.length === 0 && !n.closest('.gt-priority-bar, .gt-task-img-wrap') &&
+                !n.closest('button, [role="button"], [role="checkbox"]') && isVisible(n) && textOf(n).length > 0
+            );
+            leaves.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+            if (leaves[0]) simulateClick(leaves[0]);
+            setTimeout(() => {
+                const f = findEditableTitleField(taskEl);
+                if (f) writeTitleValue(f, emoji);
+            }, 50);
+        }
+
+        function injectPriorityButtons() {
+            injectStyles();
+            getTaskItems().forEach(taskEl => {
+                if (taskEl.querySelector('.gt-priority-bar') || isSectionHeaderItem(taskEl)) return;
+
+                const bar = document.createElement('div');
+                bar.className = 'gt-priority-bar';
+                bar.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+
+                if (CFG.priorityChips) {
+                    for (const p of PRIORITIES) {
+                        const b = document.createElement('button');
+                        b.type = 'button';
+                        b.className = 'gt-priority-btn';
+                        b.title = `${p.text} (${p.hint})`;
+                        const dot = document.createElement('span');
+                        dot.textContent = p.emoji;
+                        const lbl = document.createElement('span');
+                        lbl.textContent = p.text;
+                        b.append(dot, lbl);
+                        b.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+                        b.addEventListener('click', e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setPriorityEmoji(taskEl, p.emoji);
+                        });
+                        bar.appendChild(b);
+                    }
+                }
+
+                if (CFG.taskImages) {
+                    const imgBtn = document.createElement('button');
+                    imgBtn.type = 'button';
+                    imgBtn.className = 'gt-priority-btn';
+                    imgBtn.title = 'Add or replace image (or Ctrl+V while selected)';
+                    imgBtn.textContent = '🖼️';
+                    imgBtn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+                    imgBtn.addEventListener('click', e => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        TaskImages.pickForTask(taskEl, getTaskMeta(taskEl).title);
+                    });
+                    bar.appendChild(imgBtn);
+                }
+
+                taskEl.appendChild(bar);
+            });
+            updatePriorityBarVisibility();
+        }
+
+        // --- New task -> default due date = Today ---
+        const firstSeenAt = new WeakMap();
+        const dueHandled = new WeakSet();
+        let dueInitDone = false;
+        let dueBusy = false;
+        let protectedRow = null;     // new task row that filters must never hide
+        let protectedUntil = 0;
+
+        function protectRow(r, ms) {
+            protectedRow = r;
+            protectedUntil = Date.now() + ms;
+        }
+
+        // Title field present (even if currently hidden) and empty?
+        function hasEmptyTitleField(el) {
+            const fields = el.querySelectorAll('textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), [contenteditable="true"]');
+            for (const f of fields) {
+                if (f.closest('.gt-priority-bar, .gt-task-img-wrap') || isDetailsField(f)) continue;
+                const nested = f.closest('div[role="listitem"]');
+                if (nested && nested !== el) continue;
+                if (!fieldValue(f).trim()) return true;
+            }
+            return false;
+        }
+
+        // Filters must not hide: the row being edited, the protected new row, or a just-created empty row
+        function mustKeepVisible(el) {
+            const a = document.activeElement;
+            if (a && a !== document.body && el.contains(a) && isTitleField(a)) return true;
+            if (protectedRow === el && Date.now() < protectedUntil) return true;
+            const seen = firstSeenAt.get(el);
+            const fresh = seen === undefined ? dueInitDone : (seen > 0 && Date.now() - seen < CFG.newTaskWindowMs);
+            return fresh && hasEmptyTitleField(el);
+        }
+
+        const DATE_LBL_RX = /date|due|deadline|time|kuupäev|tähtaeg|kellaaeg/i;
+        const NOT_DATE_RX = /delete|remove|clear|repeat|kordus|detail|üksikasj|star|tärn|subtask|alamülesan|kustuta|eemalda|move|teisalda|complete|lõpeta|valmis/i;
+        const HAS_DATE_RX = /\d|today|tomorrow|yesterday|täna|homme|eile|\b(mon|tue|wed|thu|fri|sat|sun)\b|esmasp|teisip|kolmap|neljap|reede|laup|pühap/i;
+
+        function isTitleField(el) {
+            if (!el) return false;
+            const ok = el.tagName === 'TEXTAREA' ||
+                (el.tagName === 'INPUT' && !['checkbox', 'radio', 'hidden', 'button', 'submit'].includes((el.type || '').toLowerCase())) ||
+                el.isContentEditable;
+            return ok && !isDetailsField(el);
+        }
+
+        function fieldValue(f) {
+            return ((f.value !== undefined ? f.value : f.textContent) || '');
+        }
+
+        function findDateTrigger(row, field) {
+            const btns = Array.from(row.querySelectorAll('button, [role="button"]')).filter(b => {
+                if (b.closest('.gt-priority-bar, .gt-task-img-wrap, .' + MENU_CLASS)) return false;
+                if (!isVisible(b) || (field && b.contains(field))) return false;
+                const nested = b.closest('div[role="listitem"]');
+                if (nested && nested !== row) return false;
+                return b.getAttribute('role') !== 'checkbox' && !b.querySelector('[role="checkbox"], input[type="checkbox"]');
+            });
+
+            // Variant A: quick chips "Today" / "Tomorrow" right in the new row
+            const todayQuick = btns.find(b => L.today.includes(textOf(b)));
+            const tomorrowQuick = btns.find(b => L.tomorrow.includes(textOf(b)));
+            if (todayQuick && tomorrowQuick) return { quick: todayQuick };
+
+            // Variant B: "Date/time" button that opens the Done/Cancel dialog
+            const dateBtn = btns.find(b => {
+                const meta = [b.getAttribute('aria-label'), b.getAttribute('title'), b.getAttribute('data-tooltip'), textOf(b)]
+                    .filter(Boolean).join(' ');
+                return DATE_LBL_RX.test(meta) && !NOT_DATE_RX.test(meta);
+            });
+            if (!dateBtn) return null;
+            const txt = textOf(dateBtn);
+            const generic = !txt || DATE_LBL_RX.test(txt); // "Date/time", "Add date", "Kuupäev/kellaaeg"
+            return { open: dateBtn, hasDate: !generic && HAS_DATE_RX.test(txt) };
+        }
+
+        function rowIdOf(row) {
+            if (!row || !row.isConnected) return '';
+            if (row.hasAttribute('data-id')) return row.getAttribute('data-id');
+            const n = Array.from(row.querySelectorAll('[data-id]')).find(x => x.closest('div[role="listitem"]') === row);
+            return n ? n.getAttribute('data-id') : '';
+        }
+
+        // Google may re-render the row after the date is set -> find the same task again
+        function locateNewRow(row, rowId) {
+            if (row && row.isConnected) return row;
+            if (rowId) {
+                const sel = `[data-id="${CSS.escape(rowId)}"]`;
+                const n = document.querySelector(sel);
+                const r = n && (n.matches('div[role="listitem"]') ? n : n.closest('div[role="listitem"]'));
+                if (r) return r;
+            }
+            // Fallback: the only visible, open task row with an empty title
+            // (edit field still open OR a closed row that shows no title text at all)
+            const empties = getTaskItems().filter(el => {
+                if (!isVisible(el) || el.style.display === 'none') return false;
+                if (isSectionHeaderItem(el) || isCompletedTask(el)) return false;
+                const f = findEditableTitleField(el);
+                if (f) return !fieldValue(f).trim();
+                const t = stripPriorityPrefix(getTaskMeta(el).title || '').trim();
+                return !t || L.today.includes(t);
+            });
+            return empties.length === 1 ? empties[0] : null;
+        }
+
+        // Leftmost control in the row = the "mark complete" circle
+        function findCompleteToggle(r) {
+            const cands = Array.from(r.querySelectorAll('[role="checkbox"], input[type="checkbox"], button, [role="button"]'))
+                .filter(b => isVisible(b) && !b.closest('.gt-priority-bar, .gt-task-img-wrap') &&
+                    b.closest('div[role="listitem"]') === r);
+            cands.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+            return cands[0] || null;
+        }
+
+        // Closed row (no text field) -> click the empty title area right of the circle to reopen editing
+        function reopenRowEditing(r) {
+            const rr = r.getBoundingClientRect();
+            const cb = findCompleteToggle(r);
+            const cr = cb ? cb.getBoundingClientRect() : null;
+            const y = cr ? cr.top + cr.height / 2 : rr.top + Math.min(rr.height / 2, 20);
+            const xs = [(cr ? cr.right : rr.left + 40) + 40, rr.left + rr.width * 0.45];
+            for (const x of xs) {
+                const hit = document.elementFromPoint(x, y);
+                if (!hit || !r.contains(hit)) continue;
+                if (cb && (hit === cb || cb.contains(hit))) continue;
+                if (hit.closest('[role="checkbox"], .gt-priority-bar, .gt-task-img-wrap') || isColoredChip(hit)) continue;
+                log('Default due date: reopening edit mode via', hit);
+                simulateClick(hit, { x, y });
+                return true;
+            }
+            return false;
+        }
+
+        function putCaretAtEnd(f) {
+            focusNoScroll(f);
+            try {
+                if (typeof f.setSelectionRange === 'function') {
+                    const n = (f.value || '').length;
+                    f.setSelectionRange(n, n);
+                } else if (f.isContentEditable) {
+                    const sel = window.getSelection();
+                    const r = document.createRange();
+                    r.selectNodeContents(f);
+                    r.collapse(false);
+                    sel.removeAllRanges();
+                    sel.addRange(r);
+                }
+            } catch (_) { /* ignore */ }
+        }
+
+        // Put the cursor back into the new task's title and keep it there for a moment,
+        // because Google moves focus to the date button / closes edit mode after "Done".
+        function holdTitleFocus(row, field, rowId, onEnd) {
+            const t0 = Date.now();
+            let userClicked = false;
+            let stableHits = 0;
+            let lastReopenAt = 0;
+            const onUserDown = e => {
+                if (!e.isTrusted) return;
+                const r = locateNewRow(row, rowId);
+                if (!r || !r.contains(e.target)) userClicked = true; // user clicked somewhere else -> stop
+            };
+            document.addEventListener('mousedown', onUserDown, true);
+
+            const end = () => {
+                document.removeEventListener('mousedown', onUserDown, true);
+                if (onEnd) onEnd();
+            };
+
+            const step = () => {
+                if (userClicked || Date.now() - t0 > 3000 || stableHits >= 4) { end(); return; }
+
+                const r = locateNewRow(row, rowId);
+                if (r) {
+                    dueHandled.add(r);
+                    protectRow(r, 1500);
+                    if (r.style.display === 'none') r.style.display = '';
+                    if (!rowId) rowId = rowIdOf(r);
+                    const a = document.activeElement;
+                    if (a && r.contains(a) && isTitleField(a)) {
+                        stableHits++;
+                    } else {
+                        stableHits = 0;
+                        const f = (field && field.isConnected && r.contains(field)) ? field : findEditableTitleField(r);
+                        if (f) {
+                            putCaretAtEnd(f);
+                        } else if (Date.now() - lastReopenAt > 450) {
+                            lastReopenAt = Date.now();
+                            reopenRowEditing(r);
+                        }
+                    }
+                }
+                setTimeout(step, 120);
+            };
+            step();
+        }
+
+        function applyTodayToNewTask(row, field, attempt) {
+            if (!row.isConnected) return;
+            const trg = findDateTrigger(row, field);
+            if (!trg) {
+                if (attempt < 8) setTimeout(() => applyTodayToNewTask(row, field, attempt + 1), 120);
+                else log('Default due date: date control not found in new task row', row);
+                return;
+            }
+            if (trg.hasDate) { log('Default due date: new task already has a date'); return; }
+
+            dueBusy = true;
+            const rowId = rowIdOf(row);
+            const finish = () => {
+                holdTitleFocus(row, field, rowId, () => {
+                    dueBusy = false;
+                    scheduleScrollGuard();
+                });
+            };
+            if (trg.quick) {
+                simulateClick(trg.quick);
+                setTimeout(finish, 150);
+                return;
+            }
+            simulateClick(trg.open);
+            TasksDatePicker.pickToday(2500, finish);
+        }
+
+        function autoDueToday() {
+            if (!CFG.defaultDueToday) return;
+            const now = Date.now();
+            for (const el of getTaskItems()) {
+                // Rows present at page load are never "new"
+                if (!firstSeenAt.has(el)) firstSeenAt.set(el, dueInitDone ? now : 0);
+            }
+            dueInitDone = true;
+            if (dueBusy) return;
+
+            const a = document.activeElement;
+            if (!isTitleField(a) || fieldValue(a).trim()) return;
+            const row = a.closest('div[role="listitem"]');
+            if (!row || row.closest('[role="navigation"], nav, aside, #gte-today-calendar-card')) return;
+            if (dueHandled.has(row)) return;
+
+            if (!firstSeenAt.has(row)) firstSeenAt.set(row, now);
+            const seen = firstSeenAt.get(row);
+            if (!seen || now - seen > CFG.newTaskWindowMs) return;
+
+            dueHandled.add(row);
+            protectRow(row, 6000);
+            log('Default due date: new task detected', row);
+            applyTodayToNewTask(row, a, 0);
+        }
+
+        document.addEventListener('focusin', () => {
+            if (CFG.defaultDueToday && isTasksView()) setTimeout(autoDueToday, 60);
+        }, true);
+
+        // --- Live #tags & emojis in task rows ---
+        const TAG_RX = /(?:^|[^\p{L}\p{N}_&\/#])#([\p{L}\p{N}_-]+)(?![\p{L}\p{N}_-]|\.[a-zA-Z]{2,})/gu;
+        const EMOJI_RX = /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|(?:\p{Emoji_Presentation}\p{Emoji_Modifier}?\uFE0F?|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}))(?:\u200D(?:\p{Emoji_Presentation}|\p{Extended_Pictographic})(?:\p{Emoji_Modifier}|\uFE0F)?)*)/gu;
+        const INLINE_TAGS = new Set(['SPAN', 'A', 'B', 'I', 'EM', 'STRONG', 'MARK', 'SMALL', 'U', 'S', 'CODE']);
+
+        const metaCache = new WeakMap();
+        const liveTags = new Map();
+        const liveEmojis = new Map();
+        let renderedTagSig = null;
+        let renderedEmojiSig = null;
+
+        function extractTags(text) {
+            const out = new Map();
+            for (const m of (text || '').matchAll(TAG_RX)) {
+                const label = m[1].replace(/[-_]+$/, '');
+                if (!label || !/\p{L}/u.test(label)) continue;
+                const key = label.toLocaleLowerCase();
+                if (!out.has(key)) out.set(key, label);
+            }
+            return out;
+        }
+
+        function extractEmojis(text) {
+            const out = new Map();
+            for (const m of (text || '').matchAll(EMOJI_RX)) {
+                const raw = m[0];
+                const key = raw.replace(/\uFE0F/g, '');
+                if (!out.has(key)) out.set(key, raw);
+            }
+            return out;
+        }
+
+        function getTaskText(el) {
+            const parts = [];
+
+            const fields = el.querySelectorAll('textarea, input:not([type="checkbox"]):not([type="hidden"]):not([type="button"]):not([type="submit"])');
+            for (const f of fields) {
+                if (f.closest('.gt-priority-bar, .gt-task-img-wrap') || isDetailsField(f)) continue;
+                const nested = f.closest('div[role="listitem"]');
+                if (nested && nested !== el) continue;
+                const v = (f.value || '').trim();
+                if (v) parts.push(v);
+            }
+
+            const blockOf = node => {
+                let p = node.parentElement;
+                while (p && p !== el && INLINE_TAGS.has(p.tagName) && !p.getAttribute('role')) {
+                    p = p.parentElement;
+                }
+                return p || el;
+            };
+
+            let lastBlock = null;
+            let buf = '';
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                const parent = n.parentElement;
+                if (!parent || parent.closest('.gt-priority-bar, .gt-task-img-wrap, script, style')) continue;
+                const nested = parent.closest('div[role="listitem"]');
+                if (nested && nested !== el) continue;
+                const txt = n.nodeValue || '';
+                if (!txt) continue;
+
+                const blk = blockOf(n);
+                if (blk !== lastBlock) {
+                    if (buf.trim()) parts.push(buf.trim());
+                    buf = txt;
+                    lastBlock = blk;
+                } else {
+                    buf += txt;
+                }
+            }
+            if (buf.trim()) parts.push(buf.trim());
+
+            return parts.join('\n');
+        }
+
+        function getTaskMeta(el) {
+            const fields = el.querySelectorAll('textarea, input:not([type="checkbox"]):not([type="hidden"]):not([type="button"]):not([type="submit"])');
+            let fieldKey = '';
+            for (const f of fields) fieldKey += '\u0001' + (f.value || '');
+            const key = (el.textContent || '') + '\u0000' + fieldKey;
+
+            const cached = metaCache.get(el);
+            if (cached && cached.key === key) return cached;
+
+            const text = getTaskText(el);
+            const firstLine = (text.split('\n').find(l => l.trim().length > 0) || '').trim();
+            const meta = { key, title: firstLine, tags: extractTags(text), emojis: extractEmojis(text) };
+            metaCache.set(el, meta);
+            return meta;
+        }
+
+        function collectFilters() {
+            const now = Date.now();
+            const visCache = new Map();
+            const activeField = document.activeElement &&
+                (document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'INPUT')
+                ? document.activeElement : null;
+            const midTyping = !!activeField && (now - lastInputAt < CFG.typingHoldMs);
+
+            const pageTitles = new Set();
+            const items = getTaskItems();
+
+            for (const el of items) {
+                if (!isAncestorVisible(el, visCache) || isCompletedTask(el)) continue;
+
+                const meta = getTaskMeta(el);
+                if (meta.title && !isSectionHeaderItem(el)) {
+                    const nFull = normalizeTitle(meta.title);
+                    const nStrip = normalizeTitle(stripPriorityPrefix(meta.title));
+                    if (nFull) pageTitles.add(nFull);
+                    if (nStrip) pageTitles.add(nStrip);
+                }
+
+                let tags, emojis;
+                if (midTyping && el.contains(activeField)) {
+                    tags = meta.tags;
+                    emojis = CFG.emojiFilters ? extractEmojis(getTaskText(el)) : new Map();
+                } else {
+                    tags = meta.tags;
+                    emojis = meta.emojis;
+                }
+
+                if (CFG.tagFilters) {
+                    for (const [key, label] of tags) liveTags.set(key, { label, seen: now });
+                }
+                if (CFG.emojiFilters) {
+                    for (const [key, label] of emojis) liveEmojis.set(key, { label, seen: now });
+                }
+            }
+
+            if (IS_STANDALONE_TASKS && CFG.todayEvents && CFG.hideCalendarTasks) {
+                TodayCalendar.setPageTaskTitles(pageTitles);
+            }
+
+            let droppedActive = false;
+            for (const [key, rec] of liveTags) {
+                if (now - rec.seen > CFG.tagGraceMs) {
+                    liveTags.delete(key);
+                    if (key === activeTag) { activeTag = null; droppedActive = true; }
+                }
+            }
+            for (const [key, rec] of liveEmojis) {
+                if (now - rec.seen > CFG.tagGraceMs) {
+                    liveEmojis.delete(key);
+                    if (key === activeEmoji) { activeEmoji = null; droppedActive = true; }
+                }
+            }
+
+            if (droppedActive) {
+                refreshFilterButtonStyles();
+                applyFilters();
+            }
+        }
+
+        // --- Sidebar filter buttons (Today + emoji chips + #tag rows) ---
+        function styleFilterButton(btn, active) {
+            btn.style.backgroundColor = active ? '#c2e7ff' : 'transparent';
+            btn.style.color = active ? '#001d35' : '#1f1f1f';
+            btn.style.fontWeight = active ? '600' : '500';
+        }
+
+        function styleEmojiChip(chip, active) {
+            chip.style.backgroundColor = active ? '#c2e7ff' : 'transparent';
+            chip.style.borderColor = active ? '#7fcfff' : '#dadce0';
+        }
+
+        function makeNavButton({ id, icon, text, height, isActive, onToggle }) {
+            const btn = document.createElement('div');
+            if (id) btn.id = id;
+            btn.setAttribute('role', 'button');
+            btn.tabIndex = 0;
+            btn.style.cssText = `display:flex; align-items:center; gap:16px; padding:0 16px; height:${height}px; margin:2px 12px; border-radius:100px; cursor:pointer; font-family:"Google Sans",Roboto,sans-serif; font-size:14px; user-select:none; box-sizing:border-box; transition:background-color .15s;`;
+
+            const ic = document.createElement('span');
+            ic.textContent = icon;
+            ic.style.cssText = 'font-size:16px; line-height:1; width:20px; text-align:center; color:#5f6368;';
+            const label = document.createElement('span');
+            label.textContent = text;
+            label.style.cssText = 'overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+            btn.append(ic, label);
+
+            btn.addEventListener('mouseenter', () => { if (!isActive()) btn.style.backgroundColor = 'rgba(0,0,0,0.05)'; });
+            btn.addEventListener('mouseleave', () => { if (!isActive()) btn.style.backgroundColor = 'transparent'; });
+            ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(t => btn.addEventListener(t, e => e.stopPropagation()));
+            btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onToggle(); });
+            btn.addEventListener('keydown', e => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); }
+            });
+            styleFilterButton(btn, isActive());
+            return btn;
+        }
+
+        function makeEmojiChip({ key, label, isActive, onToggle }) {
+            const chip = document.createElement('div');
+            chip.setAttribute('role', 'button');
+            chip.tabIndex = 0;
+            chip.dataset.gteEmoji = key;
+            const pLbl = PRIORITY_LABEL.get(key);
+            chip.title = pLbl ? `${pLbl} (${label})` : `Show only tasks with ${label}`;
+            chip.style.cssText = `display:inline-flex; align-items:center; justify-content:center; gap:4px;
+                min-width:34px; height:30px; padding:0 9px; border-radius:100px; border:1px solid #dadce0;
+                cursor:pointer; font-family:"Google Sans",Roboto,sans-serif; font-size:15px; line-height:1;
+                user-select:none; box-sizing:border-box; transition:background-color .15s, border-color .15s;`;
+            chip.textContent = label;
+
+            chip.addEventListener('mouseenter', () => { if (!isActive()) chip.style.backgroundColor = 'rgba(0,0,0,0.05)'; });
+            chip.addEventListener('mouseleave', () => { if (!isActive()) chip.style.backgroundColor = 'transparent'; });
+            ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(t => chip.addEventListener(t, e => e.stopPropagation()));
+            chip.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onToggle(); });
+            chip.addEventListener('keydown', e => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); }
+            });
+            styleEmojiChip(chip, isActive());
+            return chip;
+        }
+
+        let allTasksRowRef = null;
+
+        function afterFilterChange(turnedOn) {
+            refreshFilterButtonStyles();
+            if (IS_STANDALONE_TASKS && CFG.todayEvents) {
+                TodayCalendar.syncTodayFilter(isTodayFilterActive);
+            }
+            const starredView = document.body.innerText.includes('Add a starred task');
+            if (turnedOn && starredView && allTasksRowRef) {
+                switchingToAll = true;
+                (allTasksRowRef.querySelector('[role="button"], a, button') || allTasksRowRef).click();
+                setTimeout(() => { switchingToAll = false; applyFilters(); }, 180);
+            } else {
+                applyFilters();
+            }
+        }
+
+        function refreshFilterButtonStyles() {
+            const todayBtn = document.getElementById('gt-today-filter-btn');
+            if (todayBtn) styleFilterButton(todayBtn, isTodayFilterActive);
+            document.querySelectorAll('#gt-emoji-filters [data-gte-emoji]').forEach(c =>
+                styleEmojiChip(c, c.dataset.gteEmoji === activeEmoji));
+            document.querySelectorAll('#gt-tag-filters [data-gte-tag]').forEach(b =>
+                styleFilterButton(b, b.dataset.gteTag === activeTag));
+        }
+
+        function ensureFilterGroup(todayBtn) {
+            let group = document.getElementById('gt-filter-group');
+            if (!group) {
+                group = document.createElement('div');
+                group.id = 'gt-filter-group';
+                const emojiBox = document.createElement('div');
+                emojiBox.id = 'gt-emoji-filters';
+                emojiBox.style.cssText = 'display:none; flex-wrap:wrap; gap:6px; padding:4px 16px 6px 24px; box-sizing:border-box;';
+                const tagBox = document.createElement('div');
+                tagBox.id = 'gt-tag-filters';
+                group.append(emojiBox, tagBox);
+            }
+            if (group.previousElementSibling !== todayBtn) todayBtn.after(group);
+            return group;
+        }
+
+        function injectTodayButton() {
+            if (document.getElementById('gt-today-filter-btn')) return;
+            const leaves = Array.from(document.querySelectorAll('span, div')).filter(el => el.children.length === 0 && el.offsetWidth > 0);
+            const allTasksLeaf = leaves.find(el => L.allTasks.includes(textOf(el)));
+            const starredLeaf = leaves.find(el => L.starred.includes(textOf(el)));
+            if (!allTasksLeaf || !starredLeaf) return;
+
+            let nav = starredLeaf.parentElement;
+            while (nav && nav !== document.body && !nav.contains(allTasksLeaf)) nav = nav.parentElement;
+            if (!nav || nav === document.body) return;
+
+            const children = Array.from(nav.children);
+            const allTasksRow = children.find(c => c.contains(allTasksLeaf));
+            const starredRow = children.find(c => c.contains(starredLeaf));
+            if (!starredRow) return;
+            allTasksRowRef = allTasksRow;
+
+            const btn = makeNavButton({
+                id: 'gt-today-filter-btn', icon: '📅', text: 'Today', height: 40,
+                isActive: () => isTodayFilterActive,
+                onToggle: () => { isTodayFilterActive = !isTodayFilterActive; afterFilterChange(isTodayFilterActive); },
+            });
+            nav.insertBefore(btn, starredRow.nextSibling);
+            renderedTagSig = null;
+            renderedEmojiSig = null;
+
+            [allTasksRow, starredRow].forEach(row => {
+                if (!row) return;
+                row.addEventListener('click', () => {
+                    if (switchingToAll || !isAnyFilterActive()) return;
+                    isTodayFilterActive = false;
+                    activeTag = null;
+                    activeEmoji = null;
+                    refreshFilterButtonStyles();
+                    if (IS_STANDALONE_TASKS && CFG.todayEvents) {
+                        TodayCalendar.syncTodayFilter(false);
+                    }
+                    setTimeout(applyFilters, 50);
+                });
+            });
+        }
+
+        function renderEmojiFilters() {
+            const todayBtn = document.getElementById('gt-today-filter-btn');
+            if (!todayBtn) return;
+            ensureFilterGroup(todayBtn);
+
+            const keys = Array.from(liveEmojis.keys()).sort((a, b) => {
+                const pa = PRIORITY_ORDER.has(a) ? PRIORITY_ORDER.get(a) : 99;
+                const pb = PRIORITY_ORDER.has(b) ? PRIORITY_ORDER.get(b) : 99;
+                if (pa !== pb) return pa - pb;
+                return a < b ? -1 : a > b ? 1 : 0;
+            });
+            const sig = keys.map(k => k + '=' + liveEmojis.get(k).label).join('|');
+            const box = document.getElementById('gt-emoji-filters');
+            if (!box || sig === renderedEmojiSig) return;
+
+            box.replaceChildren();
+            renderedEmojiSig = sig;
+            box.style.display = keys.length ? 'flex' : 'none';
+
+            for (const key of keys) {
+                const label = liveEmojis.get(key).label;
+                box.appendChild(makeEmojiChip({
+                    key, label,
+                    isActive: () => activeEmoji === key,
+                    onToggle: () => { activeEmoji = activeEmoji === key ? null : key; afterFilterChange(!!activeEmoji); },
+                }));
+            }
+        }
+
+        function renderTagFilters() {
+            const todayBtn = document.getElementById('gt-today-filter-btn');
+            if (!todayBtn) return;
+            ensureFilterGroup(todayBtn);
+
+            const keys = Array.from(liveTags.keys()).sort((a, b) => a.localeCompare(b, 'et'));
+            const sig = keys.map(k => k + '=' + liveTags.get(k).label).join('|');
+            const box = document.getElementById('gt-tag-filters');
+            if (!box || sig === renderedTagSig) return;
+
+            box.replaceChildren();
+            renderedTagSig = sig;
+
+            for (const key of keys) {
+                const label = liveTags.get(key).label;
+                const b = makeNavButton({
+                    icon: '#', text: label, height: 32,
+                    isActive: () => activeTag === key,
+                    onToggle: () => { activeTag = activeTag === key ? null : key; afterFilterChange(!!activeTag); },
+                });
+                b.dataset.gteTag = key;
+                b.title = `Show only tasks with #${label}`;
+                box.appendChild(b);
+            }
+        }
+
+        // --- Filtering ---
+        function isColoredChip(el) {
+            let curr = el;
+            for (let i = 0; i < 4 && curr && curr !== document.body; i++) {
+                const m = (getComputedStyle(curr).color || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                if (m) {
+                    const r = +m[1], g = +m[2], b = +m[3];
+                    if (Math.max(r, g, b) - Math.min(r, g, b) > 30) return true;
+                }
+                curr = curr.parentElement;
+            }
+            return false;
+        }
+
+        const setDisplay = (el, val) => { if (el.style.display !== val) el.style.display = val; };
+
+        function buildTodayMatcher() {
+            const d = new Date();
+            const day = d.getDate();
+            const mEn = d.toLocaleString('en-US', { month: 'short' });
+            const mEt = d.toLocaleString('et-EE', { month: 'short' }).replace('.', '');
+
+            const todayRx = /\b(today|täna|past|overdue|möödunud)\b/i;
+            const relTimeRx = /\b(\d+\s*(hours?|hrs?|minutes?|mins?|tundi?|minut(it)?)\s*(ago|tagasi)|in\s+\d+\s*(hours?|hrs?|minutes?|mins?)|\d+\s*(tunni|minuti)\s*pärast|just now|äsja)\b/i;
+            const dateRx1 = new RegExp('\\b(' + mEn + '|' + mEt + ')\\.?\\s+' + day + '(?!\\d)', 'i');
+            const dateRx2 = new RegExp('(?<!\\d)' + day + '\\.?\\s+(' + mEn + '|' + mEt + ')\\b', 'i');
+            const timeLineRx = /^\d{1,2}:\d{2}(\s?[ap]m)?$/i;
+            // Overdue: "Yesterday", "2 days ago", "3 weeks ago", "Eile", "2 päeva tagasi", "Past due" ...
+            const overdueRx = /(?<![\p{L}\p{N}])(yesterday|eile|üleeile|overdue|past due|\d+\s*(?:days?|weeks?|months?|years?)\s+ago|\d+\s*(?:päev|päeva|nädal|nädala|nädalat|kuu|kuud|aasta|aastat)\s+tagasi)(?![\p{L}])/iu;
+            const todayStart = startOfToday();
+
+            // "Nov 28", "Mon, Nov 30", "Nov 28, 2025", "28. nov", "28 nov 2025" -> Date (or null)
+            function parseChipDate(t) {
+                const s = (t || '').toLowerCase();
+                let mon, dd, yy = null;
+                let m = /(?<![\p{L}])(\p{L}{3,})\.?\s+(\d{1,2})(?!\d)(?:,?\s+(\d{4}))?/u.exec(s);
+                if (m && MONTHS[m[1]] !== undefined) {
+                    mon = MONTHS[m[1]]; dd = +m[2]; yy = m[3] ? +m[3] : null;
+                } else {
+                    m = /(?<!\d)(\d{1,2})\.?\s+(\p{L}{3,})\.?(?:\s+(\d{4}))?/u.exec(s);
+                    if (!m || MONTHS[m[2]] === undefined) return null;
+                    dd = +m[1]; mon = MONTHS[m[2]]; yy = m[3] ? +m[3] : null;
+                }
+                if (!dd || dd > 31) return null;
+                return new Date(yy === null ? todayStart.getFullYear() : yy, mon, dd);
+            }
+
+            function isRedChip(el) {
+                let curr = el;
+                for (let i = 0; i < 4 && curr && curr !== document.body; i++) {
+                    const m = (getComputedStyle(curr).color || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                    if (m) {
+                        const r = +m[1], g = +m[2], b = +m[3];
+                        if (r >= 150 && g <= 110 && b <= 110 && r - Math.max(g, b) > 70) return true;
+                    }
+                    curr = curr.parentElement;
+                }
+                return false;
+            }
+
+            const isOverdueText = t => {
+                if (overdueRx.test(t)) return true;
+                const d = parseChipDate(t);
+                return !!d && d < todayStart;
+            };
+            const isTodayText = t => todayRx.test(t) || dateRx1.test(t) || dateRx2.test(t) || isOverdueText(t);
+            return {
+                isTodayText,
+                isTodayChip: n => {
+                    const t = textOf(n);
+                    return (timeLineRx.test(t) || todayRx.test(t) || dateRx1.test(t) || dateRx2.test(t) || relTimeRx.test(t)) &&
+                        isColoredChip(n);
+                },
+                // Overdue date chip (Google shows these in red): Yesterday / N days ago / earlier date
+                isOverdueChip: n => {
+                    const t = textOf(n);
+                    if (!t || !isColoredChip(n)) return false;
+                    return isOverdueText(t) || (isRedChip(n) && /[\p{L}\p{N}]/u.test(t));
+                },
+            };
+        }
+
+        function applyFilters() {
+            const items = getTaskItems();
+            if (!isAnyFilterActive()) {
+                items.forEach(el => setDisplay(el, ''));
+                return;
+            }
+
+            const today = isTodayFilterActive ? buildTodayMatcher() : null;
+            const leavesOf = el => Array.from(el.querySelectorAll('*')).filter(n =>
+                n.children.length === 0 && !n.closest('.gt-priority-bar, .gt-task-img-wrap') && textOf(n) !== '');
+
+            const rows = [];
+            let lastParent = null;
+            let inTodaySection = false;
+
+            items.forEach(el => {
+                if (el.parentElement !== lastParent) {
+                    lastParent = el.parentElement;
+                    inTodaySection = false;
+                }
+
+                if (isSectionHeaderItem(el)) {
+                    let show = true;
+                    if (today) {
+                        inTodaySection = today.isTodayText(leavesOf(el).map(textOf).join('\n'));
+                        show = inTodaySection;
+                    }
+                    rows.push({ el, header: true, show, parent: lastParent });
+                    return;
+                }
+
+                let show = true;
+                if (today) {
+                    const leaves = leavesOf(el);
+                    show = inTodaySection || leaves.some(today.isTodayChip) ||
+                        (!isCompletedTask(el) && leaves.some(today.isOverdueChip));
+                }
+                if (show && (activeTag || activeEmoji)) {
+                    const meta = getTaskMeta(el);
+                    if (activeTag && !meta.tags.has(activeTag)) show = false;
+                    if (activeEmoji && !meta.emojis.has(activeEmoji)) show = false;
+                }
+                if (!show && mustKeepVisible(el)) show = true;
+                rows.push({ el, header: false, show, parent: lastParent });
+            });
+
+            // Keep parent task visible if any nested subtask matched
+            const byEl = new Map(rows.map(r => [r.el, r]));
+            rows.forEach(r => {
+                if (!r.show) return;
+                let p = r.el.parentElement && r.el.parentElement.closest('div[role="listitem"]');
+                while (p) {
+                    const pr = byEl.get(p);
+                    if (pr) pr.show = true;
+                    p = p.parentElement && p.parentElement.closest('div[role="listitem"]');
+                }
+            });
+
+            // Hide section headers that have no matching task under them
+            if (activeTag || activeEmoji) {
+                rows.forEach((r, i) => {
+                    if (!r.header || !r.show) return;
+                    let any = false;
+                    for (let j = i + 1; j < rows.length && !rows[j].header && rows[j].parent === r.parent; j++) {
+                        if (rows[j].show) { any = true; break; }
+                    }
+                    r.show = any;
+                });
+            }
+
+            rows.forEach(r => setDisplay(r.el, r.show ? '' : 'none'));
+        }
+
+        function tick() {
+            if (CFG.defaultDueToday) autoDueToday();
+            if (CFG.todayFilter || CFG.emojiFilters || CFG.tagFilters) injectTodayButton();
+            if (CFG.emojiFilters || CFG.tagFilters || (IS_STANDALONE_TASKS && CFG.todayEvents)) collectFilters();
+            if (CFG.emojiFilters) renderEmojiFilters();
+            if (CFG.tagFilters) renderTagFilters();
+            if (CFG.priorityChips || CFG.taskImages) injectPriorityButtons();
+            if (CFG.taskImages) {
+                getTaskItems().forEach(el => {
+                    if (!isSectionHeaderItem(el)) TaskImages.renderForTask(el, getTaskMeta(el).title);
+                });
+            }
+            if (isAnyFilterActive()) applyFilters();
+            if (IS_STANDALONE_TASKS) {
+                TodayCalendar.tick(isTodayFilterActive);
+                resetTrappedScroll();
+            }
+        }
+
+        if (IS_STANDALONE_TASKS) {
+            PAGE_WIN.gteDebugTags = function () {
+                const visCache = new Map();
+                const rows = getTaskItems().map((el, i) => {
+                    const meta = getTaskMeta(el);
+                    return {
+                        i,
+                        ancestorVis: isAncestorVisible(el, visCache),
+                        header: isSectionHeaderItem(el),
+                        completed: isCompletedTask(el),
+                        display: el.style.display,
+                        emojis: Array.from(meta.emojis.values()).join(' '),
+                        tags: Array.from(meta.tags.values()).join(', '),
+                        text: getTaskText(el).replace(/\n/g, ' | ').slice(0, 120),
+                    };
+                });
+                console.table(rows);
+                console.log('[GTE]', {
+                    liveEmojis: Array.from(liveEmojis.entries()),
+                    liveTags: Array.from(liveTags.entries()),
+                    activeEmoji, activeTag, today: isTodayFilterActive,
+                });
+                return rows;
+            };
+        }
+
+        return { tick };
+    })();
+
+    // ======================================================================
+    // Scheduler: one throttled watcher for everything
+    // ======================================================================
+    function tick() {
+        try {
+            if (CFG.quickDates) {
+                TasksDatePicker.scan();
+                if (IS_CAL && IS_TOP) CalendarDatePicker.scan();
+            }
+            if (isTasksView()) TasksList.tick();
+            else TodayCalendar.tick(false);
+        } catch (err) {
+            console.warn('[GTE] tick error', err);
+        }
+    }
+
+    let pending = false;
+    function schedule() {
+        if (pending) return;
+        pending = true;
+        setTimeout(() => { pending = false; tick(); }, CFG.throttleMs);
+    }
+
+    new MutationObserver(schedule).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['aria-hidden', 'aria-expanded'],
+    });
+    setInterval(tick, CFG.fallbackScanMs);
+    tick();
+})();
