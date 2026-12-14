@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google Tasks & Calendar Enhancements
 // @namespace    hansa24.margus
-// @version      9.10
-// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today & parse today/tomorrow/lunch/evening/night from title, auto Google Keep search links for #tags, Today & Tomorrow filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
+// @version      9.13
+// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today & parse P1/P2/P3 + today/tomorrow/lunch/evening/night from title, auto Google Keep search links for #tags, Today (with Lunch/Evening/Night) / Tomorrow / No Date filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
 // @match        https://tasks.google.com/*
 // @match        https://calendar.google.com/*
 // @match        https://mail.google.com/*
@@ -34,12 +34,15 @@
         ],
         defaultDueToday: true,            // new task -> due date is set to Today automatically
         parseTitleDateTime: true,         // new task -> parse today/tomorrow + lunch/evening/night from title
+        parseTitlePriority: true,         // task title -> parse P1/P2/P3 and set 🔴/🟡/🟢 priority emoji
         keepTagLinks: true,               // adding #tag in task title -> append Google Keep search link to Details
         newTaskWindowMs: 2500,            // a row counts as "new" if its empty title gets focus within this time
         todayFilter: true,
+        todayTimeFilters: true,           // Today Lunch / Today Evening / Today Night sub-filters under Today
         tomorrowFilter: true,
-        emojiFilters: true,              // live emoji filter chips under "Today"/"Tomorrow"
-        tagFilters: true,                 // live #tag filter rows under "Today"/"Tomorrow"
+        noDateFilter: true,
+        emojiFilters: true,              // live emoji filter chips under date filters
+        tagFilters: true,                 // live #tag filter rows under date filters
         tagGraceMs: 2000,                 // drop unused filters after this delay (avoids redraw flicker)
         typingHoldMs: 1200,               // don't spawn half-typed tags (#ba) mid-keystroke
         priorityChips: true,
@@ -133,6 +136,7 @@
             document.querySelector('div[role="listitem"]'),
             document.getElementById('gt-today-filter-btn'),
             document.getElementById('gt-tomorrow-filter-btn'),
+            document.getElementById('gt-nodate-filter-btn'),
             document.querySelector('main, [role="main"]'),
         ].filter(Boolean);
 
@@ -2345,7 +2349,9 @@
     // ======================================================================
     const TasksList = (() => {
         let isTodayFilterActive = false;
+        let activeTodayTimeHour = null;
         let isTomorrowFilterActive = false;
+        let isNoDateFilterActive = false;
         let activeTag = null;
         let activeEmoji = null;
         let activeTaskEl = null;
@@ -2362,9 +2368,11 @@
         const PRIORITY_LABEL = new Map(PRIORITIES.map(p => [p.emoji, p.text]));
 
         const getDateFilterMode = () =>
-            isTodayFilterActive ? 'today' : (isTomorrowFilterActive ? 'tomorrow' : 'all');
+            (isTodayFilterActive || activeTodayTimeHour !== null)
+                ? 'today'
+                : (isTomorrowFilterActive ? 'tomorrow' : 'all');
         const isAnyFilterActive = () =>
-            isTodayFilterActive || isTomorrowFilterActive || !!activeTag || !!activeEmoji;
+            isTodayFilterActive || activeTodayTimeHour !== null || isTomorrowFilterActive || isNoDateFilterActive || !!activeTag || !!activeEmoji;
 
         const getTaskItems = () =>
             Array.from(document.querySelectorAll('div[role="listitem"]'))
@@ -3185,6 +3193,42 @@
             if (opts.onDone) setTimeout(opts.onDone, 80);
         }
 
+        const PRIORITY_TOKEN_MAP = { p1: '🔴', p2: '🟡', p3: '🟢' };
+        let priorityBusy = false;
+
+        function parseTitlePriority(title) {
+            const raw = (title || '').trim();
+            if (!raw) return null;
+            const rx = /(?<![\p{L}\p{N}#])(p[123])(?![\p{L}\p{N}])/giu;
+            let lastMatch = null;
+            for (const m of raw.matchAll(rx)) lastMatch = m;
+            if (!lastMatch) return null;
+
+            const emoji = PRIORITY_TOKEN_MAP[lastMatch[1].toLowerCase()];
+            if (!emoji) return null;
+
+            // Remove matched P1/P2/P3 token(s) and replace any existing priority emoji prefix
+            const withoutTokens = raw.replace(rx, ' ').replace(/\s{2,}/g, ' ').trim();
+            const cleaned = stripPriorityPrefix(withoutTokens).replace(/^[:\-–—]\s+/, '').trim();
+            if (!cleaned) return null;
+            return { emoji, nextTitle: `${emoji} ${cleaned}` };
+        }
+
+        function applyTitlePriority(field) {
+            if (!CFG.parseTitlePriority || !field) return null;
+            const current = fieldValue(field).trim();
+            const parsed = parseTitlePriority(current);
+            if (!parsed || parsed.nextTitle === current) return null;
+            priorityBusy = true;
+            try {
+                writeFieldValue(field, parsed.nextTitle, true);
+            } finally {
+                priorityBusy = false;
+            }
+            log('Title priority applied', parsed.emoji, parsed.nextTitle);
+            return parsed.nextTitle;
+        }
+
         document.addEventListener('focusin', e => {
             if (!isTasksView()) return;
             if (CFG.keepTagLinks && isTitleField(e.target)) {
@@ -3197,14 +3241,15 @@
         }, true);
 
         document.addEventListener('keydown', e => {
-            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks) || !isTasksView()) return;
+            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks && !CFG.parseTitlePriority) || !isTasksView()) return;
             if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
             const field = e.target;
             if (!isTitleField(field)) return;
             const row = field.closest('div[role="listitem"]');
             if (!row || row.closest('[role="navigation"], nav, aside, #gte-today-calendar-card')) return;
 
-            const title = fieldValue(field).trim();
+            const updatedTitle = applyTitlePriority(field);
+            const title = (updatedTitle || fieldValue(field)).trim();
             const keepTags = getAddedKeepTags(row, title, field);
             const isNew = CFG.parseTitleDateTime && isTrackedNewTask(row);
             const parsed = isNew ? parseTitleDateTime(title) : null;
@@ -3236,7 +3281,7 @@
         }, true);
 
         document.addEventListener('focusout', e => {
-            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks) || !isTasksView() || dueBusy || keepBusy) return;
+            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks && !CFG.parseTitlePriority) || !isTasksView() || dueBusy || keepBusy || priorityBusy) return;
             const field = e.target;
             if (!isTitleField(field)) return;
             const row = field.closest('div[role="listitem"]');
@@ -3245,7 +3290,9 @@
             const stayingInRow = !!(e.relatedTarget && row.contains(e.relatedTarget));
             const movedToDetails = !!(e.relatedTarget && row.contains(e.relatedTarget) &&
                 (isDetailsField(e.relatedTarget) || e.relatedTarget === findEditableDetailsField(row, field)));
-            const title = fieldValue(field).trim();
+
+            const updatedTitle = (!stayingInRow || movedToDetails) ? applyTitlePriority(field) : null;
+            const title = (updatedTitle || fieldValue(field)).trim();
             const keepTags = (!stayingInRow || movedToDetails) ? getAddedKeepTags(row, title, field) : [];
             const isNew = !stayingInRow && CFG.parseTitleDateTime && isTrackedNewTask(row);
             const parsed = isNew ? parseTitleDateTime(title) : null;
@@ -3273,8 +3320,18 @@
                 }
             } else if (needsDate) {
                 commitNewTaskTitle(row, field, title, parsed);
-            } else if (!stayingInRow) {
-                initialTitleTags.delete(row);
+            } else {
+                if (updatedTitle) {
+                    const nextTarget = e.relatedTarget;
+                    setTimeout(() => {
+                        if (nextTarget && nextTarget.isConnected && typeof nextTarget.focus === 'function') {
+                            focusNoScroll(nextTarget);
+                        } else if (document.activeElement === field) {
+                            field.blur();
+                        }
+                    }, 40);
+                }
+                if (!stayingInRow) initialTitleTags.delete(row);
             }
         }, true);
 
@@ -3515,11 +3572,25 @@
             }
         }
 
+        function getTodayTimeFilters() {
+            return [
+                { id: 'gt-today-lunch-filter-btn',   icon: '🍽️', text: 'Today Lunch',   hour: getTimePresetHour('lunch', 12) },
+                { id: 'gt-today-evening-filter-btn', icon: '🌆', text: 'Today Evening', hour: getTimePresetHour('evening', 18) },
+                { id: 'gt-today-night-filter-btn',   icon: '🌙', text: 'Today Night',   hour: getTimePresetHour('night', 21) },
+            ];
+        }
+
         function refreshFilterButtonStyles() {
             const todayBtn = document.getElementById('gt-today-filter-btn');
             if (todayBtn) styleFilterButton(todayBtn, isTodayFilterActive);
+            for (const tf of getTodayTimeFilters()) {
+                const b = document.getElementById(tf.id);
+                if (b) styleFilterButton(b, activeTodayTimeHour === tf.hour);
+            }
             const tomorrowBtn = document.getElementById('gt-tomorrow-filter-btn');
             if (tomorrowBtn) styleFilterButton(tomorrowBtn, isTomorrowFilterActive);
+            const noDateBtn = document.getElementById('gt-nodate-filter-btn');
+            if (noDateBtn) styleFilterButton(noDateBtn, isNoDateFilterActive);
             document.querySelectorAll('#gt-emoji-filters [data-gte-emoji]').forEach(c =>
                 styleEmojiChip(c, c.dataset.gteEmoji === activeEmoji));
             document.querySelectorAll('#gt-tag-filters [data-gte-tag]').forEach(b =>
@@ -3527,7 +3598,11 @@
         }
 
         function getFilterGroupAnchor() {
-            return document.getElementById('gt-tomorrow-filter-btn') ||
+            return document.getElementById('gt-nodate-filter-btn') ||
+                document.getElementById('gt-tomorrow-filter-btn') ||
+                document.getElementById('gt-today-night-filter-btn') ||
+                document.getElementById('gt-today-evening-filter-btn') ||
+                document.getElementById('gt-today-lunch-filter-btn') ||
                 document.getElementById('gt-today-filter-btn') ||
                 (starredRowRef && starredRowRef.isConnected ? starredRowRef : null);
         }
@@ -3549,10 +3624,13 @@
         }
 
         function injectFilterButtons() {
+            const todayTimes = CFG.todayTimeFilters ? getTodayTimeFilters() : [];
             const needToday = CFG.todayFilter && !document.getElementById('gt-today-filter-btn');
+            const needTodayTimes = todayTimes.some(tf => !document.getElementById(tf.id));
             const needTomorrow = CFG.tomorrowFilter && !document.getElementById('gt-tomorrow-filter-btn');
+            const needNoDate = CFG.noDateFilter && !document.getElementById('gt-nodate-filter-btn');
             const needAnchor = (CFG.emojiFilters || CFG.tagFilters) && !getFilterGroupAnchor();
-            if (!needToday && !needTomorrow && !needAnchor) return;
+            if (!needToday && !needTodayTimes && !needTomorrow && !needNoDate && !needAnchor) return;
 
             const leaves = Array.from(document.querySelectorAll('span, div')).filter(el => el.children.length === 0 && el.offsetWidth > 0);
             const allTasksLeaf = leaves.find(el => L.allTasks.includes(textOf(el)));
@@ -3579,7 +3657,11 @@
                         isActive: () => isTodayFilterActive,
                         onToggle: () => {
                             isTodayFilterActive = !isTodayFilterActive;
-                            if (isTodayFilterActive) isTomorrowFilterActive = false;
+                            if (isTodayFilterActive) {
+                                activeTodayTimeHour = null;
+                                isTomorrowFilterActive = false;
+                                isNoDateFilterActive = false;
+                            }
                             afterFilterChange(isTodayFilterActive);
                         },
                     });
@@ -3590,6 +3672,32 @@
                 anchor = todayBtn;
             }
 
+            for (const tf of todayTimes) {
+                let b = document.getElementById(tf.id);
+                if (!b) {
+                    b = makeNavButton({
+                        id: tf.id, icon: tf.icon, text: tf.text, height: 32,
+                        isActive: () => activeTodayTimeHour === tf.hour,
+                        onToggle: () => {
+                            const next = activeTodayTimeHour === tf.hour ? null : tf.hour;
+                            activeTodayTimeHour = next;
+                            if (next !== null) {
+                                isTodayFilterActive = false;
+                                isTomorrowFilterActive = false;
+                                isNoDateFilterActive = false;
+                            }
+                            afterFilterChange(next !== null);
+                        },
+                    });
+                    b.style.paddingLeft = '28px';
+                    b.title = `Show today & overdue tasks at ${String(tf.hour).padStart(2, '0')}:00`;
+                    nav.insertBefore(b, anchor.nextSibling);
+                    renderedTagSig = null;
+                    renderedEmojiSig = null;
+                }
+                anchor = b;
+            }
+
             if (CFG.tomorrowFilter) {
                 let tomorrowBtn = document.getElementById('gt-tomorrow-filter-btn');
                 if (!tomorrowBtn) {
@@ -3598,7 +3706,11 @@
                         isActive: () => isTomorrowFilterActive,
                         onToggle: () => {
                             isTomorrowFilterActive = !isTomorrowFilterActive;
-                            if (isTomorrowFilterActive) isTodayFilterActive = false;
+                            if (isTomorrowFilterActive) {
+                                isTodayFilterActive = false;
+                                activeTodayTimeHour = null;
+                                isNoDateFilterActive = false;
+                            }
                             afterFilterChange(isTomorrowFilterActive);
                         },
                     });
@@ -3607,6 +3719,29 @@
                     renderedEmojiSig = null;
                 }
                 anchor = tomorrowBtn;
+            }
+
+            if (CFG.noDateFilter) {
+                let noDateBtn = document.getElementById('gt-nodate-filter-btn');
+                if (!noDateBtn) {
+                    noDateBtn = makeNavButton({
+                        id: 'gt-nodate-filter-btn', icon: '🚫', text: 'No Date', height: 40,
+                        isActive: () => isNoDateFilterActive,
+                        onToggle: () => {
+                            isNoDateFilterActive = !isNoDateFilterActive;
+                            if (isNoDateFilterActive) {
+                                isTodayFilterActive = false;
+                                activeTodayTimeHour = null;
+                                isTomorrowFilterActive = false;
+                            }
+                            afterFilterChange(isNoDateFilterActive);
+                        },
+                    });
+                    nav.insertBefore(noDateBtn, anchor.nextSibling);
+                    renderedTagSig = null;
+                    renderedEmojiSig = null;
+                }
+                anchor = noDateBtn;
             }
 
             const existingGroup = document.getElementById('gt-filter-group');
@@ -3618,7 +3753,9 @@
                 row.addEventListener('click', () => {
                     if (switchingToAll || !isAnyFilterActive()) return;
                     isTodayFilterActive = false;
+                    activeTodayTimeHour = null;
                     isTomorrowFilterActive = false;
+                    isNoDateFilterActive = false;
                     activeTag = null;
                     activeEmoji = null;
                     refreshFilterButtonStyles();
@@ -3722,13 +3859,19 @@
             return false;
         }
 
-        function isQuickPickTomorrow(n, itemEl) {
+        function isQuickPickDate(n, itemEl) {
             const btn = n.closest('button, [role="button"]');
-            if (!btn || !itemEl.contains(btn) || !L.tomorrow.includes(textOf(btn))) return false;
+            if (!btn || !itemEl.contains(btn)) return false;
+            const t = textOf(btn);
+            const isT = L.today.includes(t);
+            const isTmr = L.tomorrow.includes(t);
+            if (!isT && !isTmr) return false;
             const parent = btn.parentElement;
             if (!parent || !itemEl.contains(parent)) return false;
-            return Array.from(parent.querySelectorAll('button, [role="button"]'))
-                .some(b => b !== btn && L.today.includes(textOf(b)));
+            const siblings = Array.from(parent.querySelectorAll('button, [role="button"]'));
+            return isT
+                ? siblings.some(b => b !== btn && L.tomorrow.includes(textOf(b)))
+                : siblings.some(b => b !== btn && L.today.includes(textOf(b)));
         }
 
         // "Nov 28", "Mon, Nov 30", "Nov 28, 2025", "28. nov", "28 nov 2025" -> Date (or null)
@@ -3819,9 +3962,54 @@
                 isTomorrowChip: (n, itemEl) => {
                     const t = textOf(n);
                     if (!t || t.length > 48) return false;
-                    if (isQuickPickTomorrow(n, itemEl)) return false;
+                    if (isQuickPickDate(n, itemEl)) return false;
                     const textMatch = tomorrowChipRx.test(t) || (pureDateChipRx.test(t) && isTomorrowDate(t));
                     return textMatch && isDateChipEl(n, itemEl);
+                },
+            };
+        }
+
+        function buildNoDateMatcher() {
+            const curYear = startOfToday().getFullYear();
+            const noDateHeaderRx = /\b(no\s+date|kuupäevata|ilma\s+kuupäevata)\b/i;
+            const namedDayChipRx = /^(?:today|tomorrow|yesterday|täna|homme|eile|üleeile|overdue|past\s+due)(?:[\s,·]+(?:at\s+|kell\s+)?\d{1,2}:\d{2}(?:\s?[ap]m)?)?$/i;
+            const timeLineRx = /^\d{1,2}:\d{2}(\s?[ap]m)?$/i;
+            const relChipRx = /^(?:\d+\s*(?:minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago|in\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)|just\s+now|\d+\s*(?:minut(?:it)?|tundi?|päeva?|nädal(?:a|at)?|kuu(?:d)?|aasta(?:t)?)\s+tagasi|\d+\s*(?:minuti|tunni)\s+pärast|äsja)$/i;
+            const pureDateChipRx = /^(?:(?:today|tomorrow|yesterday|täna|homme|eile),?\s+)?(?:[\p{L}]{1,12}\.?,?\s+)?(?:(?:\p{L}{3,}\.?\s+\d{1,2})|(?:\d{1,2}\.?\s+\p{L}{3,}\.?))(?:,?\s+\d{4})?(?:[\s,·]+(?:at\s+|kell\s+)?\d{1,2}:\d{2}(?:\s?[ap]m)?)?$/iu;
+
+            return {
+                isNoDateHeader: t => noDateHeaderRx.test(t),
+                isAnyDateChip: (n, itemEl) => {
+                    const t = textOf(n);
+                    if (!t || t.length > 48) return false;
+                    if (isQuickPickDate(n, itemEl)) return false;
+                    if (!isDateChipEl(n, itemEl)) return false;
+                    return namedDayChipRx.test(t) ||
+                        timeLineRx.test(t) ||
+                        relChipRx.test(t) ||
+                        (pureDateChipRx.test(t) && parseChipDate(t, curYear) !== null);
+                },
+            };
+        }
+
+        function buildTimeChipMatcher(hour) {
+            let rx;
+            if (hour === 12) {
+                rx = /(?<!\d|:)12[:.]00(?:\s*p\.?m\.?)?(?!\s*a\.?m\.?|\d|:)/iu;
+            } else if (hour > 12) {
+                const h12 = hour - 12;
+                rx = new RegExp(`(?:(?<!\\d|:)${hour}[:.]00(?!\\s*a\\.?m\\.?|\\d|:)|(?<!\\d|:)0?${h12}[:.]00\\s*p\\.?m\\.?(?!\\p{L}))`, 'iu');
+            } else if (hour === 0) {
+                rx = /(?<!\d|:)(?:00[:.]00(?!\d|:)|12[:.]00\s*a\.?m\.?(?!\p{L}))/iu;
+            } else {
+                rx = new RegExp(`(?<!\\d|:)0?${hour}[:.]00(?:\\s*a\\.?m\\.?)?(?!\\s*p\\.?m\\.?|\\d|:)`, 'iu');
+            }
+            return {
+                matchesTimeChip: (n, itemEl) => {
+                    const t = textOf(n);
+                    if (!t || t.length > 48) return false;
+                    if (isQuickPickDate(n, itemEl)) return false;
+                    return rx.test(t) && isDateChipEl(n, itemEl);
                 },
             };
         }
@@ -3833,28 +4021,36 @@
                 return;
             }
 
-            const today = isTodayFilterActive ? buildTodayMatcher() : null;
+            const today = (isTodayFilterActive || activeTodayTimeHour !== null) ? buildTodayMatcher() : null;
+            const todayTime = activeTodayTimeHour !== null ? buildTimeChipMatcher(activeTodayTimeHour) : null;
             const tomorrow = isTomorrowFilterActive ? buildTomorrowMatcher() : null;
+            const noDate = isNoDateFilterActive ? buildNoDateMatcher() : null;
             const leavesOf = el => Array.from(el.querySelectorAll('*')).filter(n =>
                 n.children.length === 0 && !n.closest('.gt-priority-bar, .gt-task-img-wrap') && textOf(n) !== '');
 
             const rows = [];
             let lastParent = null;
             let inDateSection = false;
+            let sawSectionHeader = false;
 
             items.forEach(el => {
                 if (el.parentElement !== lastParent) {
                     lastParent = el.parentElement;
                     inDateSection = false;
+                    sawSectionHeader = false;
                 }
 
                 if (isSectionHeaderItem(el)) {
+                    sawSectionHeader = true;
                     let show = true;
                     if (today) {
                         inDateSection = today.isTodayText(leavesOf(el).map(textOf).join('\n'));
                         show = inDateSection;
                     } else if (tomorrow) {
                         inDateSection = tomorrow.isTomorrowText(leavesOf(el).map(textOf).join('\n'));
+                        show = inDateSection;
+                    } else if (noDate) {
+                        inDateSection = noDate.isNoDateHeader(leavesOf(el).map(textOf).join('\n'));
                         show = inDateSection;
                     }
                     rows.push({ el, header: true, show, parent: lastParent });
@@ -3864,11 +4060,22 @@
                 let show = true;
                 if (today) {
                     const leaves = leavesOf(el);
-                    show = inDateSection || leaves.some(today.isTodayChip) ||
-                        (!isCompletedTask(el) && leaves.some(today.isOverdueChip));
+                    const isTodayOrPast = sawSectionHeader
+                        ? inDateSection
+                        : (leaves.some(today.isTodayChip) || (!isCompletedTask(el) && leaves.some(today.isOverdueChip)));
+                    show = todayTime
+                        ? (isTodayOrPast && !isCompletedTask(el) && leaves.some(n => todayTime.matchesTimeChip(n, el)))
+                        : isTodayOrPast;
                 } else if (tomorrow) {
                     const leaves = leavesOf(el);
                     show = inDateSection || leaves.some(n => tomorrow.isTomorrowChip(n, el));
+                } else if (noDate) {
+                    if (sawSectionHeader) {
+                        show = inDateSection;
+                    } else {
+                        const leaves = leavesOf(el);
+                        show = !leaves.some(n => noDate.isAnyDateChip(n, el));
+                    }
                 }
                 if (show && (activeTag || activeEmoji)) {
                     const meta = getTaskMeta(el);
@@ -3892,7 +4099,7 @@
             });
 
             // Hide section headers that have no matching task under them
-            if (activeTag || activeEmoji) {
+            if (activeTag || activeEmoji || todayTime) {
                 rows.forEach((r, i) => {
                     if (!r.header || !r.show) return;
                     let any = false;
@@ -3908,7 +4115,7 @@
 
         function tick() {
             if (CFG.defaultDueToday || CFG.parseTitleDateTime) autoDueToday();
-            if (CFG.todayFilter || CFG.tomorrowFilter || CFG.emojiFilters || CFG.tagFilters) injectFilterButtons();
+            if (CFG.todayFilter || CFG.todayTimeFilters || CFG.tomorrowFilter || CFG.noDateFilter || CFG.emojiFilters || CFG.tagFilters) injectFilterButtons();
             if (CFG.emojiFilters || CFG.tagFilters || (IS_STANDALONE_TASKS && CFG.todayEvents)) collectFilters();
             if (CFG.emojiFilters) renderEmojiFilters();
             if (CFG.tagFilters) renderTagFilters();
@@ -3945,7 +4152,9 @@
                 console.log('[GTE]', {
                     liveEmojis: Array.from(liveEmojis.entries()),
                     liveTags: Array.from(liveTags.entries()),
-                    activeEmoji, activeTag, today: isTodayFilterActive, tomorrow: isTomorrowFilterActive,
+                    activeEmoji, activeTag,
+                    today: isTodayFilterActive, todayTimeHour: activeTodayTimeHour,
+                    tomorrow: isTomorrowFilterActive, noDate: isNoDateFilterActive,
                 });
                 return rows;
             };
