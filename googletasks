@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Google Tasks & Calendar Enhancements
 // @namespace    hansa24.margus
-// @version      9.7
-// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today, Today & Tomorrow filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
+// @version      9.10
+// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today & parse today/tomorrow/lunch/evening/night from title, auto Google Keep search links for #tags, Today & Tomorrow filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
 // @match        https://tasks.google.com/*
 // @match        https://calendar.google.com/*
 // @match        https://mail.google.com/*
@@ -33,6 +33,8 @@
             { label: 'Night',   icon: '🌙', hour: 21,   sub: '21:00' },
         ],
         defaultDueToday: true,            // new task -> due date is set to Today automatically
+        parseTitleDateTime: true,         // new task -> parse today/tomorrow + lunch/evening/night from title
+        keepTagLinks: true,               // adding #tag in task title -> append Google Keep search link to Details
         newTaskWindowMs: 2500,            // a row counts as "new" if its empty title gets focus within this time
         todayFilter: true,
         tomorrowFilter: true,
@@ -380,18 +382,95 @@
         return menu;
     }
 
+    function findPopupTarget(popup) {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        let posEl = null;
+        let cardEl = popup;
+        let curr = popup;
+        for (let i = 0; i < 6 && curr && curr !== document.body && curr !== document.documentElement; i++) {
+            const r = curr.getBoundingClientRect();
+            const isFullViewport = r.width >= vw - 4 && r.height >= vh - 4;
+            if (isFullViewport) break;
+            const pos = getComputedStyle(curr).position;
+            if (r.width > 0 && r.height > 0 &&
+                (curr.getAttribute('role') === 'dialog' || Math.abs(r.width - popup.offsetWidth) <= 32)) {
+                cardEl = curr;
+            }
+            if ((pos === 'fixed' || pos === 'absolute') && r.width > 0 && r.height > 0) {
+                posEl = curr;
+                break;
+            }
+            curr = curr.parentElement;
+        }
+        return posEl || cardEl || popup;
+    }
+
+    function fitPopupInViewport(popup) {
+        if (!popup || !popup.isConnected) return;
+        const margin = 12;
+        const vh = window.innerHeight;
+        const maxH = Math.max(200, vh - margin * 2);
+        const target = findPopupTarget(popup);
+
+        let rect = target.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+
+        if (rect.height > maxH || target.scrollHeight > maxH + 1 || popup.scrollHeight > maxH + 1) {
+            target.style.maxHeight = maxH + 'px';
+            target.style.overflowY = 'auto';
+            if (popup !== target) {
+                popup.style.maxHeight = maxH + 'px';
+                popup.style.overflowY = 'auto';
+            }
+            rect = target.getBoundingClientRect();
+        }
+
+        let dy = 0;
+        if (rect.bottom > vh - margin) {
+            dy = (vh - margin) - rect.bottom;
+            if (rect.top + dy < margin) dy = margin - rect.top;
+        } else if (rect.top < margin) {
+            dy = margin - rect.top;
+        }
+
+        if (Math.abs(dy) < 1) return;
+
+        const cs = getComputedStyle(target);
+        const pos = cs.position;
+        if (pos === 'fixed' || pos === 'absolute') {
+            if (cs.top !== 'auto') {
+                target.style.top = Math.round(parseFloat(cs.top) + dy) + 'px';
+                if (cs.bottom !== 'auto') target.style.bottom = 'auto';
+            } else if (cs.bottom !== 'auto') {
+                target.style.bottom = Math.round(parseFloat(cs.bottom) - dy) + 'px';
+            } else {
+                target.style.top = Math.round(rect.top + dy) + 'px';
+            }
+        } else {
+            if (pos === 'static') target.style.position = 'relative';
+            const curTop = cs.top === 'auto' ? 0 : parseFloat(cs.top) || 0;
+            target.style.top = Math.round(curTop + dy) + 'px';
+        }
+    }
+
     function mountMenu(popup, menu) {
+        const maxH = Math.max(200, window.innerHeight - 24);
         let p = popup;
         for (let i = 0; i < 3 && p && p !== document.body; i++) {
             const role = p.getAttribute('role');
             const pos = getComputedStyle(p).position;
-            p.style.maxHeight = '94vh';
+            p.style.maxHeight = maxH + 'px';
             p.style.height = 'auto';
             if (role === 'dialog' || pos === 'fixed') break;
             p = p.parentElement;
         }
         popup.classList.add(HOST_CLASS);
         popup.insertBefore(menu, popup.firstChild);
+
+        fitPopupInViewport(popup);
+        requestAnimationFrame(() => fitPopupInViewport(popup));
+        setTimeout(() => fitPopupInViewport(popup), 80);
     }
 
     const alreadyHandled = el =>
@@ -614,13 +693,14 @@
             }, steps ? 120 : 30);
         }
 
-        function selectTime(popup, hour) {
+        function selectTime(popup, hour, onDone) {
             const cancelBtn = clickableOf(findLeaf(popup, L.cancel));
             const doneBtn = clickableOf(findLeaf(popup, L.done));
             const clickDone = () => {
                 setTimeout(() => {
                     if (doneBtn && doneBtn.isConnected) simulateClick(doneBtn);
                     scheduleScrollGuard();
+                    if (onDone) setTimeout(() => onDone(true), 250);
                 }, 120);
             };
 
@@ -690,6 +770,33 @@
             setTimeout(() => pickOrType(0), 90);
         }
 
+        function selectDateAndTime(popup, targetDate, hour, onDone) {
+            if (!targetDate) {
+                if (hour !== undefined) {
+                    selectTime(popup, hour, onDone);
+                } else if (onDone) {
+                    onDone(false);
+                }
+                return;
+            }
+
+            const steps = navigateToMonth(popup, targetDate);
+            setTimeout(() => {
+                const cell = findDayCell(popup, targetDate);
+                if (cell) simulateClick(cell.closest('button, [role="button"], [role="gridcell"]') || cell);
+                if (hour !== undefined) {
+                    setTimeout(() => selectTime(popup, hour, onDone), 100);
+                } else {
+                    setTimeout(() => {
+                        const doneBtn = clickableOf(findLeaf(popup, L.done));
+                        if (doneBtn && doneBtn.isConnected) simulateClick(doneBtn);
+                        scheduleScrollGuard();
+                        if (onDone) setTimeout(() => onDone(true), 250);
+                    }, 80);
+                }
+            }, steps ? 120 : 30);
+        }
+
         // Finds the open Tasks Done/Cancel date dialog (or null)
         function findPopup() {
             const leaves = document.querySelectorAll('span, button, div');
@@ -713,7 +820,11 @@
 
         function scan() {
             const popup = findPopup();
-            if (!popup || alreadyHandled(popup)) return;
+            if (!popup) return;
+            if (alreadyHandled(popup)) {
+                fitPopupInViewport(popup);
+                return;
+            }
             const compact = popup.offsetWidth < 340 || IS_CAL || !IS_TOP;
             mountMenu(
                 popup,
@@ -722,14 +833,13 @@
             log('Tasks date+time menu injected', popup);
         }
 
-        // Wait for the date dialog to open, pick Today and press Done
-        function pickToday(timeoutMs, onDone) {
+        // Wait for the date dialog to open, pick targetDate and/or hour, and press Done
+        function pickDateTime(targetDate, hour, timeoutMs, onDone) {
             const t0 = Date.now();
             const poll = () => {
                 const popup = findPopup();
                 if (popup) {
-                    selectDate(popup, startOfToday());
-                    setTimeout(() => onDone && onDone(true), 400);
+                    selectDateAndTime(popup, targetDate, hour, onDone);
                     return;
                 }
                 if (Date.now() - t0 < timeoutMs) setTimeout(poll, 80);
@@ -738,7 +848,12 @@
             setTimeout(poll, 60);
         }
 
-        return { scan, pickToday };
+        // Wait for the date dialog to open, pick Today and press Done
+        function pickToday(timeoutMs, onDone) {
+            pickDateTime(startOfToday(), undefined, timeoutMs, onDone);
+        }
+
+        return { scan, pickToday, pickDateTime };
     })();
 
     // ======================================================================
@@ -837,6 +952,8 @@
                             const popup = curr;
                             mountMenu(popup, buildQuickMenu(d => select(popup, d), true));
                             log('Calendar date menu injected', popup);
+                        } else {
+                            fitPopupInViewport(curr);
                         }
                         return;
                     }
@@ -2275,9 +2392,27 @@
             document.head.appendChild(style);
         }
 
+        function fieldLabelOf(el) {
+            if (!el || typeof el.getAttribute !== 'function') return '';
+            const parts = [
+                el.getAttribute('placeholder'),
+                el.getAttribute('aria-label'),
+                el.getAttribute('data-placeholder'),
+                el.getAttribute('title'),
+            ];
+            const lblBy = el.getAttribute('aria-labelledby');
+            if (lblBy) {
+                for (const id of lblBy.split(/\s+/)) {
+                    const ref = id && document.getElementById(id);
+                    if (ref) parts.push(textOf(ref));
+                }
+            }
+            return parts.filter(Boolean).join(' ').toLowerCase();
+        }
+
         function isDetailsField(field) {
-            const lbl = ((field.getAttribute('placeholder') || '') + ' ' + (field.getAttribute('aria-label') || '')).toLowerCase();
-            return lbl.includes('detail') || lbl.includes('üksikasj');
+            const lbl = fieldLabelOf(field);
+            return lbl.includes('detail') || lbl.includes('üksikasj') || lbl.includes('description') || lbl.includes('kirjeld');
         }
 
         function isSectionHeaderItem(el) {
@@ -2371,7 +2506,7 @@
             });
         }
 
-        // --- Writing the emoji prefix into the title ---
+        // --- Writing the emoji prefix into the title / text into Details ---
         function findEditableTitleField(taskEl) {
             const candidates = Array.from(taskEl.querySelectorAll('*')).filter(el => {
                 if (el.closest('.gt-priority-bar, .gt-task-img-wrap') || !isVisible(el)) return false;
@@ -2386,11 +2521,44 @@
             return pool[0];
         }
 
-        function writeTitleValue(field, emoji) {
+        function findEditableDetailsField(taskEl, titleField) {
+            const candidates = Array.from(taskEl.querySelectorAll('textarea, input, [contenteditable="true"]')).filter(el => {
+                if (el.closest('.gt-priority-bar, .gt-task-img-wrap') || !isVisible(el)) return false;
+                const nested = el.closest('div[role="listitem"]');
+                if (nested && nested !== taskEl) return false;
+                if (el.tagName === 'TEXTAREA') return true;
+                if (el.tagName === 'INPUT') return !['checkbox', 'radio', 'hidden', 'button', 'submit'].includes((el.type || '').toLowerCase());
+                return el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable);
+            });
+            if (!candidates.length) return null;
+            const byLabel = candidates.find(el => el !== titleField && isDetailsField(el));
+            if (byLabel) return byLabel;
+            candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+            if (titleField) {
+                const other = candidates.find(el => el !== titleField);
+                if (other) return other;
+            }
+            return candidates.length >= 2 ? candidates[1] : null;
+        }
+
+        function findDetailsTrigger(taskEl) {
+            const rx = /^(add\s+)?details?$|^(lisa\s+)?üksikasj/i;
+            const nodes = Array.from(taskEl.querySelectorAll('button, [role="button"], span, div')).filter(el => {
+                if (el.closest('.gt-priority-bar, .gt-task-img-wrap') || !isVisible(el)) return false;
+                const nested = el.closest('div[role="listitem"]');
+                if (nested && nested !== taskEl) return false;
+                const t = textOf(el);
+                if (t && el.children.length === 0 && rx.test(t)) return true;
+                const lbl = fieldLabelOf(el);
+                return !!lbl && (lbl.includes('detail') || lbl.includes('üksikasj')) &&
+                    (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button');
+            });
+            return nodes[0] ? clickableOf(nodes[0]) : null;
+        }
+
+        function writeFieldValue(field, next, emitSpaceKey) {
             const isValueField = field.value !== undefined;
             const current = (isValueField ? field.value : field.textContent) || '';
-            const stripped = stripPriorityPrefix(current);
-            const next = current.trimStart().startsWith(emoji) ? stripped : `${emoji} ${stripped}`;
 
             focusNoScroll(field);
             if (isValueField) {
@@ -2415,8 +2583,18 @@
             field.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: next }));
             field.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: next }));
             field.dispatchEvent(new Event('change', { bubbles: true }));
-            field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
-            field.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
+            if (emitSpaceKey) {
+                field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
+                field.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ', code: 'Space', keyCode: 32 }));
+            }
+        }
+
+        function writeTitleValue(field, emoji) {
+            const isValueField = field.value !== undefined;
+            const current = (isValueField ? field.value : field.textContent) || '';
+            const stripped = stripPriorityPrefix(current);
+            const next = current.trimStart().startsWith(emoji) ? stripped : `${emoji} ${stripped}`;
+            writeFieldValue(field, next, true);
         }
 
         function setPriorityEmoji(taskEl, emoji) {
@@ -2485,17 +2663,51 @@
             updatePriorityBarVisibility();
         }
 
-        // --- New task -> default due date = Today ---
+        // --- New task -> default due date = Today + parse due date/time from title ---
         const firstSeenAt = new WeakMap();
         const dueHandled = new WeakSet();
+        const newTaskRows = new WeakSet();
+        const newTaskRowIds = new Set();
+        const titleDateParsed = new WeakSet();
+        const titleDateParsedIds = new Set();
         let dueInitDone = false;
         let dueBusy = false;
+        let stopHoldFocus = null;
         let protectedRow = null;     // new task row that filters must never hide
         let protectedUntil = 0;
 
         function protectRow(r, ms) {
             protectedRow = r;
             protectedUntil = Date.now() + ms;
+        }
+
+        function markAsNewTask(row) {
+            if (!row) return;
+            newTaskRows.add(row);
+            const id = rowIdOf(row);
+            if (id) newTaskRowIds.add(id);
+        }
+
+        function isTrackedNewTask(row) {
+            if (!row || titleDateParsed.has(row)) return false;
+            const id = rowIdOf(row);
+            if (id && titleDateParsedIds.has(id)) return false;
+            if (newTaskRows.has(row)) return true;
+            if (id && newTaskRowIds.has(id)) return true;
+            const seen = firstSeenAt.get(row);
+            return !!seen && (Date.now() - seen < CFG.newTaskWindowMs);
+        }
+
+        function markTitleDateParsed(row, rowId) {
+            if (row) {
+                titleDateParsed.add(row);
+                newTaskRows.delete(row);
+            }
+            const id = rowId || (row ? rowIdOf(row) : '');
+            if (id) {
+                titleDateParsedIds.add(id);
+                newTaskRowIds.delete(id);
+            }
         }
 
         // Title field present (even if currently hidden) and empty?
@@ -2548,14 +2760,24 @@
             // Variant A: quick chips "Today" / "Tomorrow" right in the new row
             const todayQuick = btns.find(b => L.today.includes(textOf(b)));
             const tomorrowQuick = btns.find(b => L.tomorrow.includes(textOf(b)));
-            if (todayQuick && tomorrowQuick) return { quick: todayQuick };
 
-            // Variant B: "Date/time" button that opens the Done/Cancel dialog
+            // Variant B: "Date/time" button (or existing date chip) that opens the Done/Cancel dialog
             const dateBtn = btns.find(b => {
+                if (todayQuick && tomorrowQuick && (b === todayQuick || b === tomorrowQuick)) return false;
                 const meta = [b.getAttribute('aria-label'), b.getAttribute('title'), b.getAttribute('data-tooltip'), textOf(b)]
                     .filter(Boolean).join(' ');
                 return DATE_LBL_RX.test(meta) && !NOT_DATE_RX.test(meta);
-            });
+            }) || ((!todayQuick || !tomorrowQuick) ? btns.find(b => {
+                const txt = textOf(b);
+                if (!txt || !HAS_DATE_RX.test(txt)) return false;
+                const meta = [b.getAttribute('aria-label'), b.getAttribute('title'), b.getAttribute('data-tooltip'), txt]
+                    .filter(Boolean).join(' ');
+                return !NOT_DATE_RX.test(meta);
+            }) : null);
+
+            if (todayQuick && tomorrowQuick) {
+                return { quick: todayQuick, quickToday: todayQuick, quickTomorrow: tomorrowQuick, open: dateBtn || null, hasDate: false };
+            }
             if (!dateBtn) return null;
             const txt = textOf(dateBtn);
             const generic = !txt || DATE_LBL_RX.test(txt); // "Date/time", "Add date", "Kuupäev/kellaaeg"
@@ -2589,6 +2811,26 @@
                 return !t || L.today.includes(t);
             });
             return empties.length === 1 ? empties[0] : null;
+        }
+
+        function locateTaskRowByTitle(row, rowId, title) {
+            if (row && row.isConnected) return row;
+            if (rowId) {
+                const sel = `[data-id="${CSS.escape(rowId)}"]`;
+                const n = document.querySelector(sel);
+                const r = n && (n.matches('div[role="listitem"]') ? n : n.closest('div[role="listitem"]'));
+                if (r) return r;
+            }
+            const want = normalizeTitle(title);
+            if (!want) return null;
+            const matches = getTaskItems().filter(el => {
+                if (!isVisible(el) || el.style.display === 'none') return false;
+                if (isSectionHeaderItem(el) || isCompletedTask(el)) return false;
+                const f = findEditableTitleField(el);
+                if (f && normalizeTitle(fieldValue(f)) === want) return true;
+                return normalizeTitle(getTaskMeta(el).title) === want;
+            });
+            return matches.length === 1 ? matches[0] : null;
         }
 
         // Leftmost control in the row = the "mark complete" circle
@@ -2639,28 +2881,33 @@
         // Put the cursor back into the new task's title and keep it there for a moment,
         // because Google moves focus to the date button / closes edit mode after "Done".
         function holdTitleFocus(row, field, rowId, onEnd) {
+            if (stopHoldFocus) stopHoldFocus();
             const t0 = Date.now();
-            let userClicked = false;
+            let stopped = false;
             let stableHits = 0;
             let lastReopenAt = 0;
             const onUserDown = e => {
                 if (!e.isTrusted) return;
                 const r = locateNewRow(row, rowId);
-                if (!r || !r.contains(e.target)) userClicked = true; // user clicked somewhere else -> stop
+                if (!r || !r.contains(e.target)) stopped = true; // user clicked somewhere else -> stop
             };
             document.addEventListener('mousedown', onUserDown, true);
 
             const end = () => {
+                if (stopHoldFocus === cancel) stopHoldFocus = null;
                 document.removeEventListener('mousedown', onUserDown, true);
                 if (onEnd) onEnd();
             };
+            const cancel = () => { stopped = true; };
+            stopHoldFocus = cancel;
 
             const step = () => {
-                if (userClicked || Date.now() - t0 > 3000 || stableHits >= 4) { end(); return; }
+                if (stopped || Date.now() - t0 > 3000 || stableHits >= 4) { end(); return; }
 
                 const r = locateNewRow(row, rowId);
                 if (r) {
                     dueHandled.add(r);
+                    markAsNewTask(r);
                     protectRow(r, 1500);
                     if (r.style.display === 'none') r.style.display = '';
                     if (!rowId) rowId = rowIdOf(r);
@@ -2681,6 +2928,113 @@
                 setTimeout(step, 120);
             };
             step();
+        }
+
+        function getTimePresetHour(name, fallback) {
+            const found = (CFG.timePresets || []).find(p =>
+                p && typeof p.hour === 'number' && (p.label || '').toLowerCase() === name
+            );
+            return found ? found.hour : fallback;
+        }
+
+        function parseTitleDateTime(title) {
+            const t = (title || '').trim();
+            if (!t) return null;
+
+            let dateType = null;
+            const dateRx = /(?<![\p{L}\p{N}])(today|täna|tomorrow|homme)(?![\p{L}\p{N}])/giu;
+            for (const m of t.matchAll(dateRx)) {
+                const w = m[1].toLowerCase();
+                dateType = (w === 'tomorrow' || w === 'homme') ? 'tomorrow' : 'today';
+            }
+
+            let hour;
+            const timeRx = /(?<![\p{L}\p{N}])(lunch|evening|night)(?![\p{L}\p{N}])/giu;
+            for (const m of t.matchAll(timeRx)) {
+                const w = m[1].toLowerCase();
+                if (w === 'lunch') hour = getTimePresetHour('lunch', 12);
+                else if (w === 'evening') hour = getTimePresetHour('evening', 18);
+                else if (w === 'night') hour = getTimePresetHour('night', 21);
+            }
+
+            if (!dateType && hour === undefined) return null;
+            return { dateType, hour };
+        }
+
+        function rowAlreadyHasToday(row, field) {
+            const trg = findDateTrigger(row, field);
+            if (!trg || !trg.hasDate || !trg.open) return false;
+            const txt = textOf(trg.open).toLowerCase();
+            return L.today.some(w => txt === w.toLowerCase() || txt.startsWith(w.toLowerCase() + ',') || txt.startsWith(w.toLowerCase() + ' '));
+        }
+
+        function applyParsedDateTimeToNewTask(row, rowId, title, parsed, attempt) {
+            if (dueBusy) {
+                if (attempt < 25) setTimeout(() => applyParsedDateTimeToNewTask(row, rowId, title, parsed, attempt + 1), 150);
+                return;
+            }
+            const r = locateTaskRowByTitle(row, rowId, title);
+            if (!r) {
+                if (attempt < 8) setTimeout(() => applyParsedDateTimeToNewTask(row, rowId, title, parsed, attempt + 1), 120);
+                return;
+            }
+            protectRow(r, 6000);
+            const f = findEditableTitleField(r);
+            const trg = findDateTrigger(r, f);
+            if (!trg) {
+                if (attempt === 0 || attempt === 3) reopenRowEditing(r);
+                if (attempt < 10) setTimeout(() => applyParsedDateTimeToNewTask(r, rowId || rowIdOf(r), title, parsed, attempt + 1), 150);
+                else log('Title date/time: date control not found in task row', r);
+                return;
+            }
+
+            // Skip if only "today" was requested and Today is already set
+            if (parsed.dateType === 'today' && parsed.hour === undefined && rowAlreadyHasToday(r, f)) {
+                return;
+            }
+
+            // Fast path: quick Today / Tomorrow chip when no specific time is requested
+            if (parsed.hour === undefined) {
+                if (parsed.dateType === 'tomorrow' && trg.quickTomorrow) {
+                    simulateClick(trg.quickTomorrow);
+                    if (f && document.activeElement === f) setTimeout(() => f.blur(), 80);
+                    scheduleScrollGuard();
+                    return;
+                }
+                if (parsed.dateType === 'today' && trg.quickToday) {
+                    simulateClick(trg.quickToday);
+                    if (f && document.activeElement === f) setTimeout(() => f.blur(), 80);
+                    scheduleScrollGuard();
+                    return;
+                }
+            }
+
+            if (!trg.open) {
+                if (attempt < 8) setTimeout(() => applyParsedDateTimeToNewTask(r, rowId || rowIdOf(r), title, parsed, attempt + 1), 150);
+                else log('Title date/time: modal trigger not found in task row', r);
+                return;
+            }
+
+            const targetDate = parsed.dateType
+                ? getTargetDate(parsed.dateType)
+                : (!trg.hasDate ? startOfToday() : null);
+
+            dueBusy = true;
+            const finish = () => {
+                dueBusy = false;
+                scheduleScrollGuard();
+            };
+            log('Title date/time: applying', { dateType: parsed.dateType, hour: parsed.hour }, r);
+            simulateClick(trg.open);
+            TasksDatePicker.pickDateTime(targetDate, parsed.hour, 2500, finish);
+        }
+
+        function commitNewTaskTitle(row, field, title, parsed) {
+            if (stopHoldFocus) stopHoldFocus();
+            const rowId = rowIdOf(row);
+            markTitleDateParsed(row, rowId);
+            protectRow(row, 6000);
+            setTimeout(() => applyParsedDateTimeToNewTask(row, rowId, title, parsed, 0), 80);
         }
 
         function applyTodayToNewTask(row, field, attempt) {
@@ -2711,7 +3065,7 @@
         }
 
         function autoDueToday() {
-            if (!CFG.defaultDueToday) return;
+            if (!CFG.defaultDueToday && !CFG.parseTitleDateTime) return;
             const now = Date.now();
             for (const el of getTaskItems()) {
                 // Rows present at page load are never "new"
@@ -2731,13 +3085,197 @@
             if (!seen || now - seen > CFG.newTaskWindowMs) return;
 
             dueHandled.add(row);
+            markAsNewTask(row);
+            if (!CFG.defaultDueToday) return;
+
             protectRow(row, 6000);
             log('Default due date: new task detected', row);
             applyTodayToNewTask(row, a, 0);
         }
 
-        document.addEventListener('focusin', () => {
-            if (CFG.defaultDueToday && isTasksView()) setTimeout(autoDueToday, 60);
+        // --- #tag in title -> Google Keep search link in Details ---
+        const initialTitleTags = new WeakMap(); // row -> Set of lowercase tag keys present when title editing started
+        let keepBusy = false;
+
+        function keepSearchUrl(tag) {
+            return `https://keep.google.com/#search/text%3D${encodeURIComponent(tag)}`;
+        }
+
+        function hasKeepLinkForTag(text, tag) {
+            const lower = (text || '').toLowerCase();
+            if (!lower.includes('keep.google.com')) return false;
+            const enc = encodeURIComponent(tag.toLowerCase()).toLowerCase();
+            const raw = tag.toLowerCase();
+            return lower.includes(`#search/text%3d${enc}`) || lower.includes(`#search/text=${raw}`);
+        }
+
+        function getAddedKeepTags(row, title, titleField) {
+            if (!CFG.keepTagLinks) return [];
+            const tags = extractTags(title);
+            if (!tags.size) return [];
+            const baseline = initialTitleTags.get(row) || new Set();
+            const detailsField = findEditableDetailsField(row, titleField);
+            const existingDetails = detailsField ? fieldValue(detailsField) : (row.textContent || '');
+            const added = [];
+            for (const [key, label] of tags) {
+                if (!baseline.has(key) && !hasKeepLinkForTag(existingDetails, label)) {
+                    added.push(label);
+                }
+            }
+            return added;
+        }
+
+        function writeKeepLinksToRow(row, rowId, title, tags, opts, attempt) {
+            const finishFail = () => {
+                keepBusy = false;
+                if (opts.blurAfter && opts.titleField && document.activeElement === opts.titleField) {
+                    opts.titleField.blur();
+                }
+                if (opts.onDone) opts.onDone();
+            };
+
+            const r = locateTaskRowByTitle(row, rowId, title);
+            if (!r) {
+                if (attempt < 8) setTimeout(() => writeKeepLinksToRow(row, rowId, title, tags, opts, attempt + 1), 120);
+                else finishFail();
+                return;
+            }
+            const titleField = (opts.titleField && opts.titleField.isConnected && r.contains(opts.titleField))
+                ? opts.titleField
+                : findEditableTitleField(r);
+            const detailsField = findEditableDetailsField(r, titleField);
+            if (!detailsField) {
+                if (attempt === 0 || attempt === 3) {
+                    const trg = findDetailsTrigger(r);
+                    if (trg) simulateClick(trg);
+                    else reopenRowEditing(r);
+                }
+                if (attempt < 10) setTimeout(() => writeKeepLinksToRow(r, rowId || rowIdOf(r), title, tags, opts, attempt + 1), 130);
+                else {
+                    log('Keep tag links: Details field not found in row', r);
+                    finishFail();
+                }
+                return;
+            }
+
+            try {
+                const cur = fieldValue(detailsField);
+                const missing = tags.filter(t => !hasKeepLinkForTag(cur, t));
+                if (missing.length) {
+                    const links = missing.map(keepSearchUrl).join('\n');
+                    const next = cur.trim() ? `${cur.trimEnd()}\n${links}` : links;
+                    writeFieldValue(detailsField, next, false);
+                    if (opts.keepDetailsFocus) {
+                        putCaretAtEnd(detailsField);
+                    } else if (opts.blurAfter) {
+                        setTimeout(() => {
+                            if (document.activeElement === detailsField) detailsField.blur();
+                        }, 80);
+                    }
+                    log('Keep tag links added to Details', missing, r);
+                }
+
+                const nextBase = new Set(initialTitleTags.get(r) || []);
+                for (const t of tags) nextBase.add(t.toLocaleLowerCase());
+                initialTitleTags.set(r, nextBase);
+            } finally {
+                keepBusy = false;
+            }
+
+            if (opts.onDone) setTimeout(opts.onDone, 80);
+        }
+
+        document.addEventListener('focusin', e => {
+            if (!isTasksView()) return;
+            if (CFG.keepTagLinks && isTitleField(e.target)) {
+                const row = e.target.closest('div[role="listitem"]');
+                if (row && !initialTitleTags.has(row)) {
+                    initialTitleTags.set(row, new Set(extractTags(fieldValue(e.target)).keys()));
+                }
+            }
+            if (CFG.defaultDueToday || CFG.parseTitleDateTime) setTimeout(autoDueToday, 60);
+        }, true);
+
+        document.addEventListener('keydown', e => {
+            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks) || !isTasksView()) return;
+            if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+            const field = e.target;
+            if (!isTitleField(field)) return;
+            const row = field.closest('div[role="listitem"]');
+            if (!row || row.closest('[role="navigation"], nav, aside, #gte-today-calendar-card')) return;
+
+            const title = fieldValue(field).trim();
+            const keepTags = getAddedKeepTags(row, title, field);
+            const isNew = CFG.parseTitleDateTime && isTrackedNewTask(row);
+            const parsed = isNew ? parseTitleDateTime(title) : null;
+            const needsDate = !!parsed && !(parsed.dateType === 'today' && parsed.hour === undefined && rowAlreadyHasToday(row, field));
+            if (parsed && !needsDate) markTitleDateParsed(row, rowIdOf(row));
+            if (!keepTags.length && !needsDate) return;
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (keepTags.length) {
+                keepBusy = true;
+                const rowId = rowIdOf(row);
+                if (needsDate) {
+                    if (stopHoldFocus) stopHoldFocus();
+                    markTitleDateParsed(row, rowId);
+                    protectRow(row, 6000);
+                    writeKeepLinksToRow(row, rowId, title, keepTags, {
+                        titleField: field,
+                        blurAfter: false,
+                        onDone: () => applyParsedDateTimeToNewTask(row, rowId, title, parsed, 0),
+                    }, 0);
+                } else {
+                    writeKeepLinksToRow(row, rowId, title, keepTags, { titleField: field, blurAfter: true }, 0);
+                }
+            } else {
+                commitNewTaskTitle(row, field, title, parsed);
+            }
+        }, true);
+
+        document.addEventListener('focusout', e => {
+            if ((!CFG.parseTitleDateTime && !CFG.keepTagLinks) || !isTasksView() || dueBusy || keepBusy) return;
+            const field = e.target;
+            if (!isTitleField(field)) return;
+            const row = field.closest('div[role="listitem"]');
+            if (!row || row.closest('[role="navigation"], nav, aside, #gte-today-calendar-card')) return;
+
+            const stayingInRow = !!(e.relatedTarget && row.contains(e.relatedTarget));
+            const movedToDetails = !!(e.relatedTarget && row.contains(e.relatedTarget) &&
+                (isDetailsField(e.relatedTarget) || e.relatedTarget === findEditableDetailsField(row, field)));
+            const title = fieldValue(field).trim();
+            const keepTags = (!stayingInRow || movedToDetails) ? getAddedKeepTags(row, title, field) : [];
+            const isNew = !stayingInRow && CFG.parseTitleDateTime && isTrackedNewTask(row);
+            const parsed = isNew ? parseTitleDateTime(title) : null;
+            const needsDate = !!parsed && !(parsed.dateType === 'today' && parsed.hour === undefined && rowAlreadyHasToday(row, field));
+            if (parsed && !needsDate) markTitleDateParsed(row, rowIdOf(row));
+
+            if (keepTags.length) {
+                keepBusy = true;
+                const rowId = rowIdOf(row);
+                if (needsDate) {
+                    if (stopHoldFocus) stopHoldFocus();
+                    markTitleDateParsed(row, rowId);
+                    protectRow(row, 6000);
+                    writeKeepLinksToRow(row, rowId, title, keepTags, {
+                        titleField: field,
+                        blurAfter: false,
+                        onDone: () => applyParsedDateTimeToNewTask(row, rowId, title, parsed, 0),
+                    }, 0);
+                } else {
+                    writeKeepLinksToRow(row, rowId, title, keepTags, {
+                        titleField: field,
+                        keepDetailsFocus: movedToDetails,
+                        blurAfter: !movedToDetails,
+                    }, 0);
+                }
+            } else if (needsDate) {
+                commitNewTaskTitle(row, field, title, parsed);
+            } else if (!stayingInRow) {
+                initialTitleTags.delete(row);
+            }
         }, true);
 
         // --- Live #tags & emojis in task rows ---
@@ -3369,7 +3907,7 @@
         }
 
         function tick() {
-            if (CFG.defaultDueToday) autoDueToday();
+            if (CFG.defaultDueToday || CFG.parseTitleDateTime) autoDueToday();
             if (CFG.todayFilter || CFG.tomorrowFilter || CFG.emojiFilters || CFG.tagFilters) injectFilterButtons();
             if (CFG.emojiFilters || CFG.tagFilters || (IS_STANDALONE_TASKS && CFG.todayEvents)) collectFilters();
             if (CFG.emojiFilters) renderEmojiFilters();
