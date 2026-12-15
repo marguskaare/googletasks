@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         Google Tasks & Calendar Enhancements
 // @namespace    hansa24.margus
-// @version      9.13
-// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today & parse P1/P2/P3 + today/tomorrow/lunch/evening/night from title, auto Google Keep search links for #tags, Today (with Lunch/Evening/Night) / Tomorrow / No Date filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
+// @version      9.16
+// @description  Quick date & time picker (Tasks + Calendar), new tasks default to Today (when Today filter is active) & parse P1/P2/P3 + today/tomorrow/lunch/evening/night from title, auto Google Keep search links for #tags, Today (with All Day/Lunch/Evening/Night) / Tomorrow / No Date filters, live #tag + emoji filters, P1/P2/P3/FU chips, task image attachments, and Today + 7-day Calendar events inside Google Tasks
+// @updateURL    https://raw.githubusercontent.com/marguskaare/googletasks/main/googletasks
+// @downloadURL  https://raw.githubusercontent.com/marguskaare/googletasks/main/googletasks
 // @match        https://tasks.google.com/*
 // @match        https://calendar.google.com/*
 // @match        https://mail.google.com/*
@@ -32,7 +34,7 @@
             { label: 'Evening', icon: '🌆', hour: 18,   sub: '18:00' },
             { label: 'Night',   icon: '🌙', hour: 21,   sub: '21:00' },
         ],
-        defaultDueToday: true,            // new task -> due date is set to Today automatically
+        defaultDueToday: true,            // new task -> due date is set to Today automatically (only when Today filter is active)
         parseTitleDateTime: true,         // new task -> parse today/tomorrow + lunch/evening/night from title
         parseTitlePriority: true,         // task title -> parse P1/P2/P3 and set 🔴/🟡/🟢 priority emoji
         keepTagLinks: true,               // adding #tag in task title -> append Google Keep search link to Details
@@ -3094,7 +3096,7 @@
 
             dueHandled.add(row);
             markAsNewTask(row);
-            if (!CFG.defaultDueToday) return;
+            if (!CFG.defaultDueToday || !isTodayFilterActive) return;
 
             protectRow(row, 6000);
             log('Default due date: new task detected', row);
@@ -3574,6 +3576,7 @@
 
         function getTodayTimeFilters() {
             return [
+                { id: 'gt-today-allday-filter-btn',  icon: '🌤️', text: 'Today All Day', hour: 'allday' },
                 { id: 'gt-today-lunch-filter-btn',   icon: '🍽️', text: 'Today Lunch',   hour: getTimePresetHour('lunch', 12) },
                 { id: 'gt-today-evening-filter-btn', icon: '🌆', text: 'Today Evening', hour: getTimePresetHour('evening', 18) },
                 { id: 'gt-today-night-filter-btn',   icon: '🌙', text: 'Today Night',   hour: getTimePresetHour('night', 21) },
@@ -3603,6 +3606,7 @@
                 document.getElementById('gt-today-night-filter-btn') ||
                 document.getElementById('gt-today-evening-filter-btn') ||
                 document.getElementById('gt-today-lunch-filter-btn') ||
+                document.getElementById('gt-today-allday-filter-btn') ||
                 document.getElementById('gt-today-filter-btn') ||
                 (starredRowRef && starredRowRef.isConnected ? starredRowRef : null);
         }
@@ -3690,7 +3694,9 @@
                         },
                     });
                     b.style.paddingLeft = '28px';
-                    b.title = `Show today & overdue tasks at ${String(tf.hour).padStart(2, '0')}:00`;
+                    b.title = tf.hour === 'allday'
+                        ? 'Show today & overdue tasks not set to Lunch, Evening, or Night'
+                        : `Show today & overdue tasks at ${String(tf.hour).padStart(2, '0')}:00`;
                     nav.insertBefore(b, anchor.nextSibling);
                     renderedTagSig = null;
                     renderedEmojiSig = null;
@@ -3993,6 +3999,16 @@
         }
 
         function buildTimeChipMatcher(hour) {
+            if (hour === 'allday') {
+                const excluded = [
+                    buildTimeChipMatcher(getTimePresetHour('lunch', 12)),
+                    buildTimeChipMatcher(getTimePresetHour('evening', 18)),
+                    buildTimeChipMatcher(getTimePresetHour('night', 21)),
+                ];
+                return {
+                    matchesTask: (leaves, itemEl) => !excluded.some(m => leaves.some(n => m.matchesTimeChip(n, itemEl))),
+                };
+            }
             let rx;
             if (hour === 12) {
                 rx = /(?<!\d|:)12[:.]00(?:\s*p\.?m\.?)?(?!\s*a\.?m\.?|\d|:)/iu;
@@ -4004,13 +4020,15 @@
             } else {
                 rx = new RegExp(`(?<!\\d|:)0?${hour}[:.]00(?:\\s*a\\.?m\\.?)?(?!\\s*p\\.?m\\.?|\\d|:)`, 'iu');
             }
+            const matchesTimeChip = (n, itemEl) => {
+                const t = textOf(n);
+                if (!t || t.length > 48) return false;
+                if (isQuickPickDate(n, itemEl)) return false;
+                return rx.test(t) && isDateChipEl(n, itemEl);
+            };
             return {
-                matchesTimeChip: (n, itemEl) => {
-                    const t = textOf(n);
-                    if (!t || t.length > 48) return false;
-                    if (isQuickPickDate(n, itemEl)) return false;
-                    return rx.test(t) && isDateChipEl(n, itemEl);
-                },
+                matchesTimeChip,
+                matchesTask: (leaves, itemEl) => leaves.some(n => matchesTimeChip(n, itemEl)),
             };
         }
 
@@ -4064,7 +4082,7 @@
                         ? inDateSection
                         : (leaves.some(today.isTodayChip) || (!isCompletedTask(el) && leaves.some(today.isOverdueChip)));
                     show = todayTime
-                        ? (isTodayOrPast && !isCompletedTask(el) && leaves.some(n => todayTime.matchesTimeChip(n, el)))
+                        ? (isTodayOrPast && !isCompletedTask(el) && todayTime.matchesTask(leaves, el))
                         : isTodayOrPast;
                 } else if (tomorrow) {
                     const leaves = leavesOf(el);
